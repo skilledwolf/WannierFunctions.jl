@@ -67,6 +67,20 @@ res.omega_I                           # the gauge-invariant part Ω_I
 res.dis.omega_I_trace                 # per-iteration convergence trace
 ```
 
+External many-body and downfolding packages can consume the complete Bloch-to-Wannier
+map without reconstructing an energy window:
+
+```julia
+gauge = WannierFunctions.band_gauge(model, res)
+gauge.band_indices       # absolute source-band rows at every k-point
+gauge.coefficients       # U(k), or U_opt(k) * U(k) after disentanglement
+gauge.centres_cartesian  # 3 × num_wann centres in Cartesian Å
+```
+
+The function is intentionally qualified so downstream packages can expose their own
+backend-neutral `BandGauge` without creating an export collision. For projectability
+disentanglement, `band_indices` retains the original noncontiguous window rows.
+
 Band interpolation from the result:
 
 ```julia

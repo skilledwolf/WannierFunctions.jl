@@ -22,6 +22,98 @@ struct WannierResult
 end
 
 """
+    BandGauge
+
+Complete Bloch-to-Wannier gauge returned by [`band_gauge`](@ref).
+`band_indices[k]` contains the absolute one-based source band represented by each row of
+`coefficients[k]`, and `centres_cartesian` stores the Wannier centres in Cartesian Å.
+"""
+struct BandGauge
+    band_indices::Vector{Vector{Int}}
+    coefficients::Vector{Matrix{ComplexF64}}
+    centres_cartesian::Matrix{Float64}
+
+    function BandGauge(band_indices, coefficients, centres_cartesian)
+        indices = [Int.(collect(rows)) for rows in band_indices]
+        matrices = [Matrix{ComplexF64}(C) for C in coefficients]
+        centres = Matrix{Float64}(centres_cartesian)
+        isempty(matrices) && throw(ArgumentError("a BandGauge must contain at least one k-point"))
+        length(indices) == length(matrices) ||
+            throw(DimensionMismatch("band_indices and coefficients must have the same length"))
+        nw = size(first(matrices), 2)
+        nw > 0 || throw(ArgumentError("a BandGauge must contain at least one Wannier function"))
+        size(centres) == (3, nw) ||
+            throw(DimensionMismatch("centres_cartesian must have size (3, $nw)"))
+        all(isfinite, centres) || throw(ArgumentError("centres_cartesian must be finite"))
+        identity_wannier = Matrix{ComplexF64}(I, nw, nw)
+        for k in eachindex(matrices)
+            rows, C = indices[k], matrices[k]
+            isempty(rows) && throw(ArgumentError("band_indices[$k] must not be empty"))
+            all(>(0), rows) ||
+                throw(ArgumentError("band_indices[$k] must contain positive indices"))
+            length(unique(rows)) == length(rows) ||
+                throw(ArgumentError("band_indices[$k] must contain unique indices"))
+            size(C) == (length(rows), nw) ||
+                throw(DimensionMismatch(
+                    "coefficients[$k] must have size ($(length(rows)), $nw)",
+                ))
+            all(isfinite, C) || throw(ArgumentError("coefficients[$k] must be finite"))
+            isapprox(C' * C, identity_wannier; atol=1e-10, rtol=1e-10) ||
+                throw(ArgumentError("coefficients[$k] must have orthonormal columns"))
+        end
+        new(indices, matrices, centres)
+    end
+end
+
+"""
+    band_gauge(model, result) -> BandGauge
+
+Return the complete Bloch-to-Wannier coefficients from a finished wannierisation.
+
+For isolated bands, the coefficients are the final square gauge `result.U` and the
+absolute band rows are `1:model.num_bands`. For a disentangled calculation, this composes
+the optimal-subspace embedding with the final localising rotation,
+`result.dis.Uopt[k] * result.U[:, :, k]`, and uses the authoritative, possibly
+non-contiguous rows retained in `result.dis.window_data.winbands`.
+"""
+function band_gauge(model::Model, result::WannierResult)
+    nk = nkpt(model.kgrid)
+    nw = model.num_wann
+    size(result.U) == (nw, nw, nk) ||
+        throw(DimensionMismatch("result.U is incompatible with the model"))
+    size(result.spread.centres) == (3, nw) ||
+        throw(DimensionMismatch("result centres are incompatible with the model"))
+
+    indices = Vector{Vector{Int}}(undef, nk)
+    coefficients = Vector{Matrix{ComplexF64}}(undef, nk)
+    if result.disentangled
+        dis = result.dis
+        dis === nothing && error("disentangled result does not contain disentanglement data")
+        length(dis.Uopt) == nk ||
+            throw(DimensionMismatch("result.dis.Uopt is incompatible with the model"))
+        length(dis.window_data.winbands) == nk ||
+            throw(DimensionMismatch("result window data is incompatible with the model"))
+        for k in 1:nk
+            indices[k] = copy(dis.window_data.winbands[k])
+            maximum(indices[k]; init=0) <= model.num_bands ||
+                throw(DimensionMismatch("result band rows exceed model.num_bands"))
+            size(dis.Uopt[k]) == (length(indices[k]), nw) ||
+                throw(DimensionMismatch("result.dis.Uopt[$k] is incompatible with its band rows"))
+            coefficients[k] = dis.Uopt[k] * @view(result.U[:, :, k])
+        end
+    else
+        model.num_bands == nw ||
+            throw(DimensionMismatch("an isolated result requires num_bands == num_wann"))
+        rows = collect(1:model.num_bands)
+        for k in 1:nk
+            indices[k] = copy(rows)
+            coefficients[k] = Matrix(@view result.U[:, :, k])
+        end
+    end
+    BandGauge(indices, coefficients, result.spread.centres)
+end
+
+"""
     run_wannier(model; win_min=-Inf, win_max=Inf, froz_min=-Inf, froz_max=nothing,
                 dis_num_iter=200, dis_mix_ratio=0.5, num_iter=100,
                 algorithm=:rcg, verbose=false) -> WannierResult

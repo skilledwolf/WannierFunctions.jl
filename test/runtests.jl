@@ -4,6 +4,7 @@
 include("common.jl")
 
 include("qa.jl")                    # Aqua static package-quality checks (+ JET when present)
+include("band_gauge.jl")            # stable Bloch-to-Wannier gauge for external consumers
 include("wannierise_core.jl")       # units, reference validation, disentanglement, optimizer
 include("operators_io.jl")          # TBOperator, checkpoints, Γ-only, spinors, plotting, SCDM
 include("postw90_berry.jl")         # Berry curvature/AHC, geninterp, Kubo, morb, DOS, SHC

@@ -320,6 +320,7 @@ struct DisentangleResult
     omega_I::Float64               # converged Ω_I (invariant through localisation)
     omega_I_trace::Vector{Tuple{Int,Float64,Float64,Float64}}  # (iter, ΩI(i-1), ΩI(i), Δ)
     niter::Int
+    window_data::WindowData        # authoritative absolute band rows retained for consumers
 end
 
 """
@@ -534,7 +535,7 @@ function disentangle(model::Model;
     # Fold the initial square gauge into the overlaps for the localiser.
     Mrot0 = rotate_overlaps(Mrot0, U0, kpb)
 
-    return DisentangleResult(U0, Mrot0, eigval_opt, Uopt, omega_I, trace, niter)
+    return DisentangleResult(U0, Mrot0, eigval_opt, Uopt, omega_I, trace, niter, wd)
 end
 
 "Symmetrise the disentanglement subspace embeddings (uniform window) using the band

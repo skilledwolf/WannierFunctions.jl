@@ -147,8 +147,8 @@ end
     Checkpoint(model, win, result) -> Checkpoint
 
 Assemble a checkpoint from a completed `run_wannier` result, in the state `wannier90.x` labels
-`"postwann"`. For disentangled runs the window bookkeeping and the rectangular `U_opt` are
-reconstructed from the result's `DisentangleResult`.
+`"postwann"`. For disentangled runs the authoritative window bookkeeping and rectangular
+`U_opt` are taken from the result's `DisentangleResult`.
 """
 function Checkpoint(model::Model, win::WinInput, result::WannierResult)
     nw = model.num_wann
@@ -162,11 +162,7 @@ function Checkpoint(model::Model, win::WinInput, result::WannierResult)
     ωI = NaN
     if result.disentangled
         dis = result.dis
-        eig = model.eig
-        wd = dis_windows(eig, nw;
-                         win_min=win.dis_win_min, win_max=win.dis_win_max,
-                         froz_min=win.dis_froz_min,
-                         froz_max=(win.dis_froz_max == -Inf ? nothing : win.dis_froz_max))
+        wd = dis.window_data
         lwindow = falses(nb, nk) |> Matrix{Bool}
         for k in 1:nk, i in 1:wd.ndimwin[k]
             lwindow[wd.winbands[k][i], k] = true
