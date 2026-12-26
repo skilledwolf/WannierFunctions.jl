@@ -9,13 +9,14 @@
 # Requires DFTK in the active environment:  ] add DFTK
 
 using DFTK
+using PseudoPotentialData
 using WannierFunctions
 using LinearAlgebra, Printf
 
 # --- 1. any converged DFTK calculation on a full (symmetry-unreduced) MP grid -----------
 a = 10.26                                     # Si lattice constant (Bohr)
 lattice = a / 2 * [[0 1 1.0]; [1 0 1.0]; [1 1 0.0]]
-Si = ElementPsp(:Si; psp=load_psp("hgh/lda/si-q4"))
+Si = ElementPsp(:Si, PseudoFamily("cp2k.nc.sr.lda.v0_1.largecore.gth"))
 model = model_DFT(lattice, [Si, Si], [ones(3) / 8, -ones(3) / 8];
                   functionals=LDA(), symmetries=false)
 basis = PlaneWaveBasis(model; Ecut=14, kgrid=(4, 4, 4))

@@ -19,7 +19,7 @@
 #
 # Requires:  ] add DFTK Plots     Runtime: a few minutes (same SCF as example 08).
 
-using DFTK, WannierFunctions
+using DFTK, WannierFunctions, PseudoPotentialData
 using LinearAlgebra, Printf, StaticArrays
 using Plots
 ENV["GKSwstype"] = "100"
@@ -31,7 +31,7 @@ lattice = [a -a/2 0; 0 a*√3/2 0; 0 0 c]
 dz = 3.35 / 20.0
 z1, z2 = 0.5 - dz/2, 0.5 + dz/2
 positions = [[0.0, 0.0, z1], [1/3, 2/3, z1], [1/3, 2/3, z2], [2/3, 4/3 - 1, z2]]
-C = ElementPsp(:C; psp=load_psp("hgh/lda/c-q4"))
+C = ElementPsp(:C, PseudoFamily("cp2k.nc.sr.lda.v0_1.largecore.gth"))
 
 model = model_DFT(lattice, [C, C, C, C], positions; functionals=LDA(),
                   temperature=1e-3, smearing=DFTK.Smearing.Gaussian(), symmetries=false)

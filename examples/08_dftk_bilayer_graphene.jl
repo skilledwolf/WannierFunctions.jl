@@ -8,6 +8,7 @@
 # Runtime: a few minutes (Ecut 18 Ha, 6×6×1 k-grid, ~20 Å vacuum).
 
 using DFTK
+using PseudoPotentialData
 using WannierFunctions
 using LinearAlgebra, Printf, StaticArrays
 using Plots
@@ -24,7 +25,7 @@ z1, z2 = 0.5 - dz / 2, 0.5 + dz / 2
 # layer 1: A₁ (0,0), B₁ (1/3,2/3); layer 2 shifted by the bond vector: A₂ above B₁ — Bernal
 positions = [[0.0, 0.0, z1], [1/3, 2/3, z1],
              [1/3, 2/3, z2], [2/3, 4/3 - 1, z2]]
-C = ElementPsp(:C; psp=load_psp("hgh/lda/c-q4"))
+C = ElementPsp(:C, PseudoFamily("cp2k.nc.sr.lda.v0_1.largecore.gth"))
 atoms = [C, C, C, C]
 
 model = model_DFT(lattice, atoms, positions; functionals=LDA(),

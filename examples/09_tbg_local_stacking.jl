@@ -16,6 +16,7 @@
 # Requires:  ] add DFTK Plots      Runtime: ~10–15 minutes (9 small SCFs).
 
 using DFTK
+using PseudoPotentialData
 using WannierFunctions
 using LinearAlgebra, Printf, StaticArrays
 using Plots
@@ -30,7 +31,7 @@ c = 20.0 / WannierFunctions.BOHR
 lattice = [a  -a/2     0;
            0  a*√3/2   0;
            0  0        c]
-C = ElementPsp(:C; psp=load_psp("hgh/lda/c-q4"))
+C = ElementPsp(:C, PseudoFamily("cp2k.nc.sr.lda.v0_1.largecore.gth"))
 
 # corrugation: d_z(d) = c0 + c1 Σ_n cos(G_n·d), calibrated to AA = 3.60 Å, AB = 3.35 Å
 dz_of(d1, d2) = begin

@@ -1,11 +1,12 @@
 # Live DFTK → WannierFunctions end-to-end (included by runtests.jl only when DFTK is
 # available). Mirrors examples/06_dftk_end_to_end.jl with test assertions.
 using DFTK
+using PseudoPotentialData
 
 let
     a = 10.26
     lattice = a / 2 * [[0 1 1.0]; [1 0 1.0]; [1 1 0.0]]
-    Si = ElementPsp(:Si; psp = load_psp("hgh/lda/si-q4"))
+    Si = ElementPsp(:Si, PseudoFamily("cp2k.nc.sr.lda.v0_1.largecore.gth"))
     model = model_DFT(lattice, [Si, Si], [ones(3) / 8, -ones(3) / 8];
                       functionals = LDA(), symmetries = false)
     basis = PlaneWaveBasis(model; Ecut = 14, kgrid = (4, 4, 4))
