@@ -12,7 +12,8 @@ let
     basis = PlaneWaveBasis(model; Ecut = 14, kgrid = (4, 4, 4))
     scfres = self_consistent_field(basis; tol = 1e-10)
 
-    centers = [[1, 1, 1] / 8, [-3, 1, 1] / 8, [1, -3, 1] / 8, [1, 1, -3] / 8]
+    # the four Si–Si bond centres (reduced coordinates; the atoms sit at ±(1,1,1)/8)
+    centers = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]]
     projs = [DFTK.GaussianWannierProjection(c) for c in centers]
     wmodel = wannier_model(scfres, projs; num_wann = 4)
     res = wannierise(wmodel; num_iter = 500, algorithm = :w90, conv_tol = 1e-10,
@@ -21,7 +22,7 @@ let
     @test res.spread.Ω ≈ 6.4566 atol = 0.01
     # WFs sit on the four Si–Si bond centres: (0,0,0), (½,0,0), (0,½,0), (0,0,½) mod 1
     Binv = inv(Matrix(wmodel.lattice.A))
-    for e in ([0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5])
+    for e in centers
         @test any(1:4) do n
             d = Binv * res.spread.centres[:, n] .- e
             all(abs.(d .- round.(d)) .< 0.02)             # periodic distance

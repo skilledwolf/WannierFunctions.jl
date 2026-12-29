@@ -26,8 +26,8 @@ basis = PlaneWaveBasis(model; Ecut=14, kgrid=(4, 4, 4))
 scfres = self_consistent_field(basis; tol=1e-10)
 
 # --- 2. hand off to the wannieriser in memory -----------------------------------------
-# Trial projections: Gaussians near the four bonds (the minimiser refines the centres).
-centers = [[1, 1, 1] / 8, [-3, 1, 1] / 8, [1, -3, 1] / 8, [1, 1, -3] / 8]
+# Trial projections: Gaussians on the four Si–Si bond centres (reduced coordinates).
+centers = [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]]
 projs = [DFTK.GaussianWannierProjection(c) for c in centers]
 
 wmodel = wannier_model(scfres, projs; num_wann=4)
