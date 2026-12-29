@@ -115,12 +115,13 @@ end
 
 """
     run_wannier(model; win_min=-Inf, win_max=Inf, froz_min=-Inf, froz_max=nothing,
-                dis_num_iter=200, dis_mix_ratio=0.5, num_iter=100,
-                algorithm=:rcg, verbose=false) -> WannierResult
+                dis_num_iter=200, dis_mix_ratio=0.5, algorithm=:rcg,
+                num_iter=(algorithm === :rcg ? 1000 : 100), verbose=false) -> WannierResult
 
 Keyword-first full pipeline. Disentangles first when `num_bands > num_wann` (using the given
 energy windows, eV), then localises. `algorithm` selects the spread minimiser: `:rcg` (Riemannian
-conjugate gradient with a true convergence criterion — the native default) or `:w90` (the
+conjugate gradient with a true convergence criterion, for which `num_iter` is only a maximum — the
+native default) or `:w90` (the
 reference-faithful Wannier90 optimiser, fixed `num_iter` sweeps).
 
 The `run_wannier(model, win::WinInput)` / `run_wannier(seedname)` methods drive everything from a
@@ -130,7 +131,8 @@ function run_wannier(model::Model;
                      win_min::Float64=-Inf, win_max::Float64=Inf,
                      froz_min::Float64=-Inf, froz_max::Union{Nothing,Float64}=nothing,
                      dis_num_iter::Int=200, dis_mix_ratio::Float64=0.5,
-                     num_iter::Int=100, algorithm::Symbol=:rcg, verbose::Bool=false)
+                     algorithm::Symbol=:rcg,
+                     num_iter::Int=default_num_iter(algorithm), verbose::Bool=false)
     if model.num_bands > model.num_wann
         dis = disentangle(model; win_min=win_min, win_max=win_max,
                           froz_min=froz_min, froz_max=froz_max,

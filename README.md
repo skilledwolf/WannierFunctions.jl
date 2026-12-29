@@ -106,8 +106,9 @@ Build the HTML docs locally with `julia --project=docs docs/make.jl` (works offl
 
 - **Strict input validation**: an unknown `.win` keyword is an error with a did-you-mean
   suggestion, checked against a catalogue generated from the reference parser.
-- **Two optimisers, same minima**: `:rcg` (native default, true convergence criterion) and
-  `:w90` (reference-exact trajectory, used by the CLI). The test suite asserts they agree.
+- **Two optimisers**: `:rcg` (native default, monotone, true convergence criterion) and `:w90`
+  (reference-exact trajectory, used by the CLI). They agree on the tested systems; from poor
+  starting projections either one can end in a different local minimum.
 - **Everything is an operator**: `TBOperator` carries H(R), r(R), or any Wannier-gauge
   operator; the Berry-physics stack consumes them uniformly, whether they came from a
   checkpoint, a `_tb.dat`, or a live DFTK run.

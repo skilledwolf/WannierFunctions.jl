@@ -167,7 +167,8 @@ know about the band structure:
 **3. The optimiser.** `algorithm = :rcg` (default) has a true convergence criterion and
 usually needs fewer iterations; `algorithm = :w90` reproduces the reference trajectory exactly
 (what the CLI uses, and what you want when comparing gauge-dependent outputs against
-`wannier90.x`). Both reach the same minima.
+`wannier90.x`). From good projections both reach the same minimum; from poor ones either can end
+in a different local minimum, so check the spreads and centres.
 
 ## Troubleshooting
 

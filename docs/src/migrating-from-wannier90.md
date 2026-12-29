@@ -82,7 +82,7 @@ These reproduce the reference `.wout` numbers to the test-suite tolerances or be
 - **Convergence semantics differ by optimiser.** The `.win`/CLI path uses `:w90`, where —
   matching Wannier90 — the convergence check is off unless `conv_window > 1` and the loop runs
   the full `num_iter`. The Julia-native default `:rcg` has a real convergence criterion and
-  `converged` means what it says. Same minima either way (asserted by tests).
+  `converged` means that the spread has stopped changing, which can also happen in a local minimum.
 - **Units.** Centres/spreads come back in Å / Å² even for a `bohr` cell, matching the `.wout`
   convention; energies are eV. The bohr constant is the reference default (CODATA2006).
 - **`use_ws_distance` defaults to true** (as in postw90) — mind it when comparing against old

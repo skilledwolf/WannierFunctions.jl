@@ -379,6 +379,33 @@ end
         @test r.converged
         @test r.spread.Ω ≈ 2.320904915 atol = 1e-6
         @test r.spread.ΩD ≈ 0.0 atol = 1e-9
+
+        # The optimal step grows with the number of k-points (64 here). From a scrambled start
+        # a step length that does not follow it needs more than 80 iterations.
+        U = initial_gauge(DIAMOND_MODEL.A)
+        for k in axes(U, 3)
+            X = [cis(7.0k^2 + 3.0m + 5.0m * n^2) for m in 1:4, n in 1:4]   # scrambled phases
+            U[:, :, k] = U[:, :, k] * exp(0.1 * (X - X'))
+        end
+        bv = DIAMOND_MODEL.bvectors
+        r = localize(U, rotate_overlaps(DIAMOND_MODEL.M, U, bv.kpb), bv)
+        @test r.converged
+        @test r.niter < 50
+        @test r.spread.Ω ≈ 2.320904915 atol = 1e-6
+    else
+        @test_skip false
+    end
+    # Entangled GaAs passes close to a saddle point, where a throttled :rcg stalls (Ω ≈ 19.6).
+    seed = joinpath(REFROOT, "testpostw90_gaas_kdotp", "gaas")
+    if isfile(seed * ".mmn")
+        model = read_model(seed)
+        dis = disentangle(model, read_win(seed * ".win"))
+        r_rcg = localize(dis.U0, dis.Mrot0, model.bvectors)
+        r_w90 = localize(dis.U0, dis.Mrot0, model.bvectors; algorithm = :w90, num_iter = 1000,
+                         conv_window = 3)
+        @test r_rcg.converged && r_w90.converged
+        @test r_rcg.spread.Ω ≈ r_w90.spread.Ω atol = 1e-6
+        @test issorted(r_rcg.omega_trace; rev = true)
     else
         @test_skip false
     end
