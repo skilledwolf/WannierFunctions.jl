@@ -3,8 +3,7 @@
 A derivation-level overview of the physics implemented by this package: the maximally-localised
 Wannier function (MLWF) spread functional and its minimisation, the finite-difference geometry
 that makes it computable on a discrete k-mesh, disentanglement of composite bands, and Wannier
-interpolation. The conventions here match the code and the reference Wannier90 v3.1.0; the
-implementation notes in `docs/reference-notes/` cite the reference source line-by-line.
+interpolation. The conventions here match the code and the files of Wannier90.
 
 References cited throughout:
 
@@ -204,9 +203,3 @@ is translated by supercell vectors into the Wigner–Seitz cell around WF `i`, g
 set of equivalent `R`-vectors of degeneracy `ndeg(i,j,R)`; the interpolation phase then uses those
 shifted vectors with weight `1/(N_deg(R)·ndeg(i,j,R))`. This is validated against the reference
 binary to ~2e-5 eV and is the default for the command-line front end.
-
----
-
-For exact array conventions, index orders, branch-cut handling, and file:line citations to the
-reference, see `docs/reference-notes/localization.md`, `interpolation.md`, and
-`disentanglement.md`.

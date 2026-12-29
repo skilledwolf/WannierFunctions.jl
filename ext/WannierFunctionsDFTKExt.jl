@@ -41,19 +41,8 @@ function _dftk_arrays(scfres, num_bands::Int, kmesh_tol::Float64, search_shells:
 
     # b-vector neighbour list from our own kmesh search (identical to the .nnkp convention)
     lattice = WF.Lattice(SMatrix{3,3,Float64}(unit_cell))
-    cells = WF.supercell_cells(lattice)
-    kcart = [lattice.B * k for k in kpoints]
-    dnn, multi = WF.shell_distances(kcart, lattice, cells;
-                                    search_shells=search_shells, tol=kmesh_tol)
-    shell_list, _ = WF.select_shells(kcart, lattice, cells, dnn, multi; kmesh_tol=kmesh_tol)
-    nnlist, nncell, nntot = WF.build_nnlist(kpoints, lattice, cells, dnn, shell_list, multi;
-                                            tol=kmesh_tol)
-    kpb = Matrix{Int}(undef, nntot, nk)
-    gpb = Array{Int,3}(undef, 3, nntot, nk)
-    for k in 1:nk, nn in 1:nntot
-        kpb[nn, k] = nnlist[k, nn]
-        gpb[:, nn, k] = nncell[:, k, nn]
-    end
+    kpb, gpb, info = WF.mesh_neighbours(kpoints, lattice, mp_grid; tol=kmesh_tol, search_shells)
+    nntot = info.nntot
 
     # overlaps from DFTK's plane-wave machinery
     M = Array{ComplexF64,4}(undef, num_bands, num_bands, nntot, nk)

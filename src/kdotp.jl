@@ -1,6 +1,5 @@
 # k·p expansion coefficients by Löwdin quasi-degenerate perturbation theory around a
 # reference k-point (postw90's berry_task = kdotp; exact conventions in
-# docs/reference-notes/kdotp.md). Only H(R) is needed.
 #
 #   H^{kp}(κ) ≈ T0 + Σ_a T1_a κ_a + Σ_ab T2_ab κ_a κ_b        [eV, eV·Å, eV·Å²]
 #

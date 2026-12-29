@@ -1,7 +1,6 @@
 # kpath — quantities along a high-symmetry path (postw90's kpath module): interpolated bands
 # (optionally coloured by ⟨σ·n̂⟩ or by the band-resolved spin Hall term), the occupied-manifold
-# Berry curvature, the orbital-magnetisation integrand, and the k-resolved spin Hall
-# conductivity. Exact conventions in docs/reference-notes/kpath-module.md.
+# Berry curvature, the orbital-magnetisation integrand, and the k-resolved spin Hall term.
 
 using Printf
 using StaticArrays
@@ -9,35 +8,37 @@ using StaticArrays
 """
     kpath_points(segments, lattice; num_points=100) -> (kpts, xvals)
 
-Reference path construction: segment 1 gets `num_points` samples, segment p gets
-`nint(num_points·len_p/len_1)`; each segment is sampled at fractions (i−1)/n_p (interior
-vertices appear once, as the next segment's first point) and one final point closes the path.
-`xvals` reproduce postw90's accumulation: the increment is always the *current* segment's step,
-and only the final value is forced to the exact total length (so interior-vertex x-coordinates
-differ slightly from the cumulative segment lengths — this matches the reference files).
+Sample a path given as (start, end) pairs of fractional k-vectors. The first segment is divided
+into `num_points` intervals, the others in proportion to their Cartesian length. Each segment
+contributes the left ends of its intervals; the end of the last segment closes the path.
+
+`xvals` (1/Å) is the plot abscissa in postw90's convention, so that data files can be compared
+column by column: a sample lies one interval *of its own segment* after its predecessor, also
+across a vertex, and only the last value is the exact path length. Inner vertices are therefore
+slightly off the cumulative length.
 """
-function kpath_points(segments::Vector{<:Tuple{<:AbstractVector,<:AbstractVector}},
-                      lattice::Lattice; num_points::Int=100)
-    segs = [(SVector{3,Float64}(a...), SVector{3,Float64}(b...)) for (a, b) in segments]
-    seglen = [norm(lattice.B * (b - a)) for (a, b) in segs]
-    npts = [p == 1 ? num_points :
-            round(Int, num_points * seglen[p] / seglen[1], RoundNearestTiesAway)
-            for p in 1:length(segs)]
+function kpath_points(segments::AbstractVector{<:Tuple}, lattice::Lattice; num_points::Int=100)
+    isempty(segments) && error("kpath_points: the path has no segments")
+    num_points > 0 || error("kpath_points: num_points must be positive")
+    ends = [(SVector{3,Float64}(a), SVector{3,Float64}(b)) for (a, b) in segments]
+    lengths = [norm(lattice.B * (b - a)) for (a, b) in ends]
+    lengths[1] > 0 || error("kpath_points: the first segment, which sets the point density, " *
+                            "has zero length")
+
     kpts = SVector{3,Float64}[]
     xvals = Float64[]
-    x = 0.0
-    for (p, (a, b)) in enumerate(segs)
-        for i in 1:npts[p]
-            isempty(xvals) || (x += seglen[p] / npts[p])   # crossing uses the NEW segment's step
-            f = (i - 1) / npts[p]
-            # fma mirrors the reference binary's contracted a+(b−a)·f (sign-of-zero in -path.kpt)
-            push!(kpts, SVector(fma(b[1] - a[1], f, a[1]), fma(b[2] - a[2], f, a[2]),
-                                fma(b[3] - a[3], f, a[3])))
-            push!(xvals, x)
+    for ((a, b), len) in zip(ends, lengths)
+        n = round(Int, num_points * len / lengths[1], RoundNearestTiesAway)
+        n == 0 && continue
+        step = len / n
+        x0 = isempty(xvals) ? 0.0 : xvals[end] + step
+        for i in 0:n-1
+            push!(kpts, a + (i / n) * (b - a))
+            push!(xvals, x0 + i * step)
         end
     end
-    push!(kpts, segs[end][2])                 # forced final point at the exact total length
-    push!(xvals, sum(seglen))
+    push!(kpts, ends[end][2])
+    push!(xvals, sum(lengths))
     return kpts, xvals
 end
 
@@ -61,15 +62,17 @@ end
           γ=3, α=1, β=2, smr_width=0.0, eigval_max=Inf) -> NamedTuple
 
 Quantities along a high-symmetry path. `m` is the model matching the most demanding task:
-a `BerryModel` (bands, curv), `MorbModel` (morb + curv), or `ShcModel` (shc / shc colouring);
-`spin` supplies a `SpinModel` for `bands_colour = :spin`. Returns
+a `BerryModel` (bands, curv), `MorbModel` (morb + curv), or `ShcModel`/`ShcRyooModel` (shc / shc
+colouring);
+`spin` supplies a `SpinModel` for `bands_colour = :spin`, which colours by the spin along the axis
+`polar`, `azimuth` (degrees). Returns
 `(; kpts, xvals, bands, colour, curv, morb, shc)` with postw90's conventions: `curv` is the
 **negative** Berry curvature (Ų, or bohr² with `curv_unit = :bohr2`), `morb` the LVTS12
 integrand −(G + H − 2E_F·F)/2 in eV·Ų (never unit-converted), `shc` the k-resolved
-Ω^{spin γ}_{αβ} Fermi sum. SHC quantities use fixed smearing `smr_width` (as the reference
-requires along a path).
+Ω^{spin γ}_{αβ} Fermi sum. SHC quantities are broadened by the fixed `smr_width` (eV): an
+adaptive width needs the spacing of a k-mesh, which a path does not have.
 """
-function kpath(m::Union{BerryModel,MorbModel,ShcModel};
+function kpath(m::Union{BerryModel,MorbModel,ShcModel,ShcRyooModel};
                segments::Vector{<:Tuple}, num_points::Int=100,
                tasks=(:bands,), bands_colour::Symbol=:none,
                fermi_energy::Union{Nothing,Float64}=nothing,
@@ -80,12 +83,15 @@ function kpath(m::Union{BerryModel,MorbModel,ShcModel};
     bm = m isa BerryModel ? m : m.bm
     all(t -> t in (:bands, :curv, :morb, :shc), tasks) ||
         error("kpath: tasks must be a subset of (:bands, :curv, :morb, :shc)")
-    (:curv in tasks || :morb in tasks || :shc in tasks || bands_colour != :none) &&
+    bands_colour in (:none, :spin, :shc) ||
+        error("kpath: bands_colour must be :none, :spin or :shc (got :$bands_colour)")
+    (:curv in tasks || :morb in tasks || :shc in tasks || bands_colour == :shc) &&
         fermi_energy === nothing && error("kpath: this task needs fermi_energy")
     :morb in tasks && !(m isa MorbModel) && error("kpath: morb needs a MorbModel")
-    (:shc in tasks || bands_colour == :shc) && !(m isa ShcModel) &&
+    (:shc in tasks || bands_colour == :shc) && !(m isa Union{ShcModel,ShcRyooModel}) &&
         error("kpath: shc needs an ShcModel")
     bands_colour == :spin && spin === nothing && error("kpath: spin colouring needs spin=SpinModel")
+    :curv in tasks && _require_connection(bm, "kpath (curv)")
 
     kpts, xvals = kpath_points(segments, bm.lattice; num_points=num_points)
     np = length(kpts)
@@ -119,16 +125,16 @@ function _kpath_kpoint!(bands, colour, curv, morb, shc, p::Int, m, bm::BerryMode
         E, _, U = eig_deleig_vec!(w, bm, kf; deriv=false)
         bands[:, p] = E
         if bands_colour == :spin
-            spn = _spin_diag(spin, kf, U; polar=polar, azimuth=azimuth)
-            colour[:, p] = clamp.(spn, -1.0 + 1e-8, 1.0 - 1e-8)
+            # a plot palette on [−1, 1] drops points that rounding has moved outside
+            colour[:, p] .= clamp.(_spin_diag(spin, kf, U; polar=polar, azimuth=azimuth), -1, 1)
         end
     end
     if morb !== nothing
-        f, g, h = _imfgh_kdata(m, kf, ef, w)
+        f, g, h = _morb_terms_kdata(m, kf, ef, w)
         morb[:, p] = -(g .+ h .- 2.0 * ef .* f) ./ 2.0
         curv !== nothing && (curv[:, p] = -ucnv .* f)
     elseif curv !== nothing
-        curv[:, p] = -ucnv .* _imf_kdata!(w, _berry_kdata!(w, bm, kf), ef)
+        curv[:, p] = -ucnv .* _curvature_kdata!(w, _berry_kdata!(w, bm, kf), ef)
     end
     if shc !== nothing || bands_colour == :shc
         E, ω = _shc_k_band(m, kf, 0.0, γ, α, β, false, 0.0, 0.0, smr_width, eigval_max, w)

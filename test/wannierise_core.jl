@@ -95,6 +95,73 @@
         end
     end
 
+    # ---- both R sets against an exhaustive search, on a skewed cell with short-range images ----
+    @testset "Shortest images on a skewed cell" begin
+        lat = Lattice([3.0 2.9 1.1; 0.0 1.2 0.7; 0.0 0.0 4.0])
+        mp = (3, 2, 2)
+        shifts = [mp .* t for t in Iterators.product(-7:7, -7:7, -7:7)]
+        len(R) = norm(lat.A * SVector(R))
+        irvec, ndegen = wigner_seitz(lat, mp)
+        expected = Dict{NTuple{3,Int},Int}()
+        for R in Iterators.product(-9:9, -9:9, -9:9)
+            d = [len(R .- T) for T in shifts]
+            len(R) < minimum(d) + 1e-9 && (expected[R] = count(<(len(R) + 1e-9), d))
+        end
+        @test issorted(irvec)
+        @test Dict(zip(irvec, ndegen)) == expected
+
+        centres = [0.1 5.3 -7.0; 0.2 1.7 0.4; 0.0 0.3 13.2]      # two outside the home cell
+        closest = ws_translate_dist(irvec, centres, lat, mp)
+        @test all(Iterators.product(1:3, 1:3, eachindex(irvec))) do (i, j, ir)
+            Rs = sort!(vec([irvec[ir] .+ T for T in shifts]))
+            d = [norm(centres[:, j] - centres[:, i] + lat.A * SVector(R)) for R in Rs]
+            closest[i, j, ir] == Rs[d .< minimum(d) + 1e-5]
+        end
+    end
+
+    # Images that differ by rounding only: each member of a class counts the same images.
+    @testset "Wigner–Seitz set of an almost regular cell" begin
+        a = 3.0
+        lat = Lattice([a a/2 2e-12; 0.0 a*sqrt(3)/2 0.0; 0.0 0.0 10.0])
+        regular = Lattice([a a/2 0.0; 0.0 a*sqrt(3)/2 0.0; 0.0 0.0 10.0])
+        sheared = Lattice([a a/2+2e-12 0.0; 0.0 a*sqrt(3)/2 0.0; 0.0 0.0 10.0])
+        for cell in (lat, sheared)
+            @test wigner_seitz(cell, (3, 3, 1)) == wigner_seitz(regular, (3, 3, 1))
+        end
+        # The same for a shear whose squared distances differ by about tol².
+        for shear in (1e-11, 3e-11, 1e-10)
+            irvec, ndegen = wigner_seitz(Lattice([a a/2+shear 0; 0 a*sqrt(3)/2 0; 0 0 10.0]), (3, 3, 1))
+            @test sum(inv, ndegen) ≈ 9
+        end
+    end
+
+    # ---- central differences: Σ_m m^{2p} f(m,N) = δ_{p1} ----
+    @testset "Higher-order weight factors" begin
+        for N in 1:5, p in 1:N
+            moment = sum(m^(2p) * WannierFunctions._higher_order_factor(m, N) for m in 1:N)
+            @test moment ≈ (p == 1) atol = 1e-9
+        end
+    end
+
+    # ---- outer/frozen windows, spheres and projectability ----
+    @testset "Disentanglement windows" begin
+        eig = [0.0 0.0; 1.0 1.0; 2.0 2.0; 3.0 3.0]
+        lat = Lattice(Matrix(2π * I(3)))                          # b_i = 1 Å⁻¹
+        wd = WannierFunctions.energy_windows(eig, 2; win_min = 0.5, froz_max = 1.0,
+                 spheres = [((0.9, 0.0, 0.0), 0.2)], recip = lat.B,
+                 kfrac = [SVector(0.0, 0.0, 0.0), SVector(0.5, 0.0, 0.0)])
+        @test wd.winbands == [[2, 3, 4], [1, 2]]                  # inside a periodic image / outside
+        @test wd.is_frozen == [[true, false, false], [true, true]]
+        @test_throws ErrorException WannierFunctions.energy_windows(eig, 2; win_min = 2.5)
+        @test_throws ErrorException WannierFunctions.energy_windows(eig, 2; froz_max = 2.0)
+
+        A = zeros(ComplexF64, 4, 2, 1)
+        A[1, 1] = 1; A[3, 2] = 0.8; A[2, 1] = 0.1; A[4, 2] = 0.6
+        wd = WannierFunctions.projectability_windows(eig[:, 1:1], A, 2; proj_min = 0.2, proj_max = 0.9)
+        @test wd.winbands == [[1, 3, 4]]                          # band 2 leaves a gap
+        @test wd.frozen_rows == [[1]] && wd.free_rows == [[2, 3]] && wd.has_frozen
+    end
+
     # ---- spread self-consistency: Ω ≈ ΩI+ΩOD+ΩD ≈ Σ spreads ----
     @testset "spread self-consistency" begin
         for (name, model) in (("GaAs", GAAS_MODEL), ("diamond", DIAMOND_MODEL))
@@ -116,7 +183,6 @@ end
 # =========================================================================
 # (2) VALIDATION TESTS — exact reference numbers, test-suite tolerances.
 #
-# Tolerances (docs/reference-notes/test-suite-and-targets.md §1.4):
 #   omegaI / omegaOD / omegaTotal : abs 1e-6
 #   omegaD                        : rel 5e-6 (abs 1e-6)
 #   centres                       : abs 1e-5
@@ -248,6 +314,15 @@ end  # top-level testset
             @test s.ΩD  ≈ 0.105470244  atol = 1e-6
             @test s.ΩOD ≈ 2.544910550  atol = 1e-6
             @test s.Ω   ≈ 14.499574503 atol = 1e-6
+            # Ω_I does not depend on the gauge: the same value from the overlaps handed on
+            bv = model.bvectors
+            @test res.dis.omega_I ≈ WannierFunctions.compute_spread(res.dis.Mrot0, bv).ΩI atol = 1e-10
+            # frozen bands are contained in the optimal subspace
+            @test all(eachindex(res.dis.Uopt)) do k
+                V, wd = res.dis.Uopt[k], res.dis.window_data
+                maximum(abs, V' * V - I) < 1e-12 &&
+                    all(m -> abs(sum(abs2, V[m, :]) - 1) < 1e-10, wd.frozen_rows[k])
+            end
             # Ω_I convergence trace first row matches the reference exactly.
             @test res.dis.omega_I_trace[1][2] ≈ 12.70775084 atol = 1e-5
         else
@@ -371,6 +446,9 @@ end
         @test r_rcg.converged
         @test r_rcg.spread.Ω ≈ r_w90.spread.Ω atol = 1e-8           # same minimum
         @test r_rcg.spread.Ω ≈ 4.466880976 atol = 2e-6              # reference value
+        # The gauge stays unitary to rounding, also where a generator has nearly equal eigenvalues.
+        res = run_wannier(GAAS_MODEL, read_win(GAAS_SEED * ".win"))
+        @test all(U -> norm(U'U - I) < 1e-12, eachslice(res.U; dims = 3))
     else
         @test_skip false
     end
@@ -412,6 +490,83 @@ end
 end
 
 # =========================================================================
+# (6b) GRADIENTS — against central differences of the objectives, in a scrambled gauge on a mesh
+#      with four different b-weights (knbo3, higher_order_n = 2).
+# =========================================================================
+@testset "spread gradients vs finite differences" begin
+    seed = joinpath(REFROOT, "testw90_knbo3_higher", "knbo3")
+    if isfile(seed * ".mmn")
+        W = WannierFunctions
+        m = read_model(seed)
+        bv = m.bvectors
+        nw, nk = m.num_wann, size(m.A, 3)
+        @test length(unique(round.(bv.wb; digits = 6))) == 4
+        fourw = 4 * sum(@view bv.wb[:, 1])
+        antiherm(phase) = stack(1:nk) do k
+            Y = [cis(phase * k + 3.0i + 5.0i * j^2) for i in 1:nw, j in 1:nw]
+            (Y - Y') / 2
+        end
+        U = initial_gauge(m.A)
+        Mrot = rotate_overlaps(m.M, U, bv.kpb)
+        W.apply_rotation!(U, Mrot, bv.kpb, W.expm_all(0.1 .* antiherm(1.7)))
+        X = antiherm(0.9)
+        function check(Ω, G)
+            along(s) = begin
+                Ms = copy(Mrot)
+                W.apply_rotation!(copy(U), Ms, bv.kpb, W.expm_all(X .* (s / fourw)))
+                Ω(Ms)
+            end
+            h = 1e-6
+            @test -real(dot(G, X)) / fourw ≈ (along(h) - along(-h)) / 2h rtol = 1e-4
+            @test all(k -> G[:, :, k] ≈ -G[:, :, k]', 1:nk)
+        end
+        guides = [3.0 * sin(i + 4n) for i in 1:3, n in 1:nw]
+        for g in (nothing, guides)
+            sr = compute_spread(Mrot, bv; guides = g)
+            check(M -> compute_spread(M, bv; guides = g).Ω,
+                  W.omega_gradient(Mrot, bv, sr.centres; guides = g))
+        end
+        for constrain in (true, false)
+            sl = SLWF(4, 0.7, constrain, guides[:, 1:4])
+            check(M -> slwf_omega(M, bv, sl).ΩC, slwf_gradient(Mrot, bv, sl))
+        end
+        # Selecting every function without a constraint is the full spread.
+        @test slwf_omega(Mrot, bv, SLWF(nw, 1.0, false, zeros(3, nw))).ΩC ≈ compute_spread(Mrot, bv).Ω
+
+        # Without a constraint the target centres are not needed.
+        @test slwf_gradient(Mrot, bv, SLWF(2, 0.0, false, zeros(3, 0))) ==
+              slwf_gradient(Mrot, bv, SLWF(2, 0.7, false, guides[:, 1:2]))
+
+        # A vanishing diagonal overlap has no phase: the gradient stays finite, and that pair adds
+        # nothing, as in the limit of a small modulus with the phase term removed.
+        Mzero = copy(Mrot)
+        Mzero[1, 1, 1, 1] = 0
+        r = compute_spread(Mzero, bv).centres
+        G0 = W.omega_gradient(Mzero, bv, r)
+        @test all(isfinite, G0)
+        Mpair = copy(Mzero)
+        Mpair[:, 1, 1, 1] .= 0                     # the whole column of that pair
+        @test G0 == W.omega_gradient(Mpair, bv, r)
+        @test all(isfinite, slwf_gradient(Mzero, bv, SLWF(4, 0.7, true, guides[:, 1:4])))
+        @test all(isfinite, W.ss_gradient(Mzero, bv, W.ss_data(bv)))
+
+        # Preconditioner: the identity for an infinite filter width, otherwise it keeps G
+        # anti-Hermitian and a descent direction.
+        irvec, ndegen = wigner_seitz(m.lattice, m.kgrid.mp_grid)
+        pc = (; kfrac = m.kgrid.frac, irvec, ndegen,
+              Rcart = [m.lattice.A * SVector{3,Float64}(R...) for R in irvec])
+        sr = compute_spread(Mrot, bv)
+        G = W.omega_gradient(Mrot, bv, sr.centres)
+        @test W._precond_filter(G, pc, Inf, nw) ≈ G
+        Gp = W._precond_filter(G, pc, sr.Ω, nw)
+        @test all(k -> Gp[:, :, k] ≈ -Gp[:, :, k]', 1:nk)
+        @test 0 < real(dot(Gp, G)) < real(dot(G, G))
+    else
+        @test_skip false
+    end
+end
+
+# =========================================================================
 # (7) .nnkp GENERATION (-pp mode) — the k-mesh built from the .win alone must
 #     reproduce the shells/weights derived from the .mmn connectivity, and the
 #     projections block must parse.
@@ -447,6 +602,69 @@ end
     else
         @test_skip false
     end
+end
+
+# The order of the neighbours is part of the interface with wannier90.x and pw2wannier90.x: the
+# .mmn files of the reference suite list them as wannier90.x -pp did.
+@testset "Neighbour order vs .mmn" begin
+    for (dir, seed) in (("testw90_example04", "copper"),                # one shell, 64 k-points
+                        ("testpostw90_te_gyrotropic", "Te"),            # two shells
+                        ("testw90_benzene_gamma_val_hexcell", "benzene"),       # half set at Γ
+                        ("testw90_na_chain_gamma", "Na_chain"),         # multiples passed over
+                        ("testpostw90_pt_shc_ryoo", "Pt"),
+                        ("testw90_disentanglement_sawfs", "H3S"),
+                        ("testw90_lavo3_dissphere", "LaVO3"),
+                        ("testpostw90_fe_morb_transl_inv_higher", "Fe"))        # b and 2b
+        path = joinpath(REFROOT, dir, seed)
+        tmp = mktempdir()
+        mmn = path * ".mmn"
+        if !isfile(mmn) && isfile(mmn * ".bz2") && Sys.which("bunzip2") !== nothing
+            mmn = joinpath(tmp, "x.mmn")
+            run(pipeline(`bunzip2 -kc $(path * ".mmn.bz2")`, stdout = mmn))
+        end
+        if !isfile(mmn)
+            @test_skip false
+            continue
+        end
+        out, info = generate_nnkp(path; out = joinpath(tmp, "x.nnkp"))
+        _, kpb, gpb, _, nk, nntot = read_mmn(mmn)
+        lines = readlines(out)
+        start = findfirst(==("begin nnkpts"), lines) + 1
+        rows = [parse.(Int, split(ln)) for ln in lines[start+1:start+nk*info.nntot]]
+        @test rows == [[k, kpb[b, k], gpb[:, b, k]...] for b in 1:nntot, k in 1:nk][:]
+    end
+end
+
+@testset "Neighbour mesh of difficult cells" begin
+    mesh(N...) = vec([SVector((i, j, k) ./ N) for k in 0:N[3]-1, j in 0:N[2]-1, i in 0:N[1]-1])
+    completeness(kfrac, lat, kpb, gpb, w) = sum(axes(kpb, 1)) do n
+        b = lat.B * (kfrac[kpb[n, 1]] + gpb[:, n, 1] - kfrac[1])
+        w(n) * b * b'
+    end
+    # k-points written with 6 decimals, small Brillouin zone
+    lat = Lattice(6.0 * [0 1 1; 1 0 1; 1 1 0])
+    kfrac = [round.(k; digits = 6) for k in mesh(3, 3, 3)]
+    kpb, gpb, info = WannierFunctions.mesh_neighbours(kfrac, lat, (3, 3, 3))
+    @test (kpb, gpb) == WannierFunctions.mesh_neighbours(mesh(3, 3, 3), lat, (3, 3, 3))[1:2]
+    @test info.nntot == 8
+    @test completeness(kfrac, lat, kpb, gpb, n -> info.weights[1]) ≈ I atol = 1e-5
+    bv = WannierFunctions.build_bvectors(WannierFunctions.KGrid(kfrac, (3, 3, 3)), lat, kpb, gpb)
+    @test bv.nntot == 8
+
+    # Shell 2 of the c = 2a cell and shell 300 of the long, finely sampled one (first vectors of
+    # 0.002 Å⁻¹) hold multiples of the first vectors ±c* next to ±a*, ±b*. They must not replace
+    # the nearest neighbours.
+    for (a, c, N, nshells) in ((3.0, 6.0, (4, 4, 4), 36), (10.0, 50.0, (1, 1, 60), 400))
+        lat = Lattice([a 0 0; 0 a 0; 0 0 c])
+        kfrac = mesh(N...)
+        kpb, gpb, info = WannierFunctions.mesh_neighbours(kfrac, lat, N; search_shells = nshells)
+        shell = reduce(vcat, fill.(eachindex(info.multi), info.multi))
+        @test completeness(kfrac, lat, kpb, gpb, n -> info.weights[shell[n]]) ≈ I atol = 1e-6
+        @test info.multi[1] == 2 && info.dnn[1] ≈ 2π / (c * N[3])
+        @test info.weights[1] * 2 * info.dnn[1]^2 > 0.2      # share of ±c* in the zz component
+    end
+
+    @test_throws ErrorException WannierFunctions.mesh_neighbours(mesh(2, 2, 2)[1:7], lat, (2, 2, 2))
 end
 
 # =========================================================================

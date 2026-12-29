@@ -4,26 +4,27 @@
 [![Docs](https://img.shields.io/badge/docs-dev-blue.svg)](https://tobiaswolf.net/WannierFunctions.jl/dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A modern, from-scratch Julia implementation of the complete **Wannier90 tool chain** —
+A modern Julia implementation of the complete **Wannier90 tool chain** —
 maximally-localised Wannier functions, disentanglement, Wannier interpolation, and the full
 `postw90` physics surface — **drop-in compatible** with the standard `.win/.amn/.mmn/.eig`
 files, and also usable entirely **in memory** from a Julia DFT code (DFTK.jl), with no files
 and no external binaries.
 
-It is an independent reimplementation, not affiliated with nor derived from the source of the
-official [Wannier90](https://wannier.org) project. Every feature is validated against
-reference oracles — see [Validation](docs/src/validation.md) for the methodology and numbers
-(454 tests; spread components typically reproduce the reference to print precision).
+It is a separate project, not affiliated with the official [Wannier90](https://wannier.org)
+project. Its code is written from the published papers and the documented file formats (see
+[Origin of the code](docs/src/wannier90-compat.md#Origin-of-the-code) for the history). Every
+feature is validated against reference outputs — see [Validation](docs/src/validation.md) for the methodology and numbers
+(1117 tests; spread components typically reproduce the reference to print precision).
 
 ## What's inside
 
 | | |
 |---|---|
-| **Core** | Marzari–Vanderbilt localisation (`:w90` reference-exact and `:rcg` Riemannian CG optimisers), Souza–Marzari–Vanderbilt disentanglement, Wigner–Seitz Wannier interpolation, Γ-only real-orthogonal algorithm, spinors |
+| **Core** | Marzari–Vanderbilt localisation (`:w90`, same iterates as `wannier90.x`, and `:rcg` Riemannian CG optimisers), Souza–Marzari–Vanderbilt disentanglement, Wigner–Seitz Wannier interpolation, Γ-only real-orthogonal algorithm, spinors |
 | **Drop-in binaries** | [`bin/wannier90.jl`](bin/wannier90.jl) (incl. `-pp`), [`bin/postw90.jl`](bin/postw90.jl), [`bin/w90chk2chk.jl`](bin/w90chk2chk.jl) — same inputs, same output files, same formats |
 | **postw90 physics** | Berry curvature + AHC (adaptive mesh, Fermi scans), orbital magnetisation, Kubo optical conductivity + JDOS, spin Hall (Qiao + Ryoo, tetrahedron method), shift current, k·p expansion, gyrotropic tensors, DOS (spin-decomposed, projected), BoltzWann, kpath/kslice, geninterp, spin moments |
 | **Advanced wannierisation** | SCDM automatic projections, PDWF projectability disentanglement, `dis_spheres`, guiding centres, preconditioned CG, SLWF+C selective localisation, symmetry-adapted WFs (incl. constrained disentanglement), Stengel–Spaldin functional, higher-order finite differences |
-| **Beyond parity** | Ballistic (Landauer) transport, tight-binding model input (`_hr.dat`/`_tb.dat` → the whole physics stack), irreducible-BZ symmetrised integration, circular injection current, FermiSurfer export, in-memory **DFTK.jl bridge** with projection-free SCDM |
+| **Beyond parity** | Ballistic (Landauer) transport, tight-binding model input (`_hr.dat`/`_tb.dat` → the whole physics stack), irreducible-BZ symmetrised integration, injection current (linear and circular), FermiSurfer export, in-memory **DFTK.jl bridge** with projection-free SCDM |
 
 The one reference feature deliberately out of scope is lead–conductor–lead transport
 (`tran_lcr`); see [compatibility notes](docs/src/wannier90-compat.md) for that and every other
@@ -98,16 +99,15 @@ graphene from first principles** (figures in [examples/output](examples/output))
 | [File formats](docs/src/file-formats.md) | `.win/.amn/.mmn/.eig/_hr.dat/…` specifications |
 | [Migrating from Wannier90](docs/src/migrating-from-wannier90.md) | Mapping an existing workflow |
 | [Examples](examples/README.md) | Ten runnable scripts with reference numbers and plots |
-| [docs/reference-notes/](docs/reference-notes/) | Implementation-grade notes per algorithm (conventions, oracle anchors, upstream quirks) |
 
 Build the HTML docs locally with `julia --project=docs docs/make.jl` (works offline).
 
 ## Design notes for the impatient
 
 - **Strict input validation**: an unknown `.win` keyword is an error with a did-you-mean
-  suggestion, checked against a catalogue generated from the reference parser.
+  suggestion, checked against the keywords of the Wannier90 user guide.
 - **Two optimisers**: `:rcg` (native default, monotone, true convergence criterion) and `:w90`
-  (reference-exact trajectory, used by the CLI). They agree on the tested systems; from poor
+  (same iterates as `wannier90.x` up to rounding, used by the CLI). They agree on the tested systems; from poor
   starting projections either one can end in a different local minimum.
 - **Everything is an operator**: `TBOperator` carries H(R), r(R), or any Wannier-gauge
   operator; the Berry-physics stack consumes them uniformly, whether they came from a

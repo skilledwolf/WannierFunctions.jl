@@ -1,196 +1,189 @@
-# Ballistic (Landauer–Büttiker) quantum conductance of a periodic chain — wannier90's
-# `transport_mode = bulk` (transport.F90): the 1D-periodic Wannier Hamiltonian is cut into
-# principal layers H00/H01, lead surface Green functions are built by the López-Sancho
-# decimation (tran_transfer), and T(E) = Tr[Γ_L G^r Γ_R G^a] (Fisher–Lee) plus the
-# Green-function DOS are scanned over an energy window. The `_htB.dat` read/write formats are
-# drop-in compatible, so a wannier90.x `tran_read_ht` run on the same file is byte-comparable.
+# Ballistic (Landauer) transport along a periodic chain of principal layers.
+#
+# The Wannier Hamiltonian is cut into layers so thick that only adjacent ones couple: H00 inside a
+# layer, H01 from a layer to the next. Transfer matrices give the self-energies of the two
+# semi-infinite halves (López Sancho, López Sancho, Rubio, J. Phys. F 15, 851 (1985)), and these the
+# conductance Tr[Γ_L G Γ_R G†] (Fisher, Lee, PRB 23, 6851 (1981); Buongiorno Nardelli, PRB 60,
+# 7828 (1999)).
 
 using LinearAlgebra
+using StaticArrays
 
-const TRAN_ETA = 0.0005im       # small imaginary part of E for the retarded GF (transport.F90:90)
-const TRAN_NTERX = 50           # max decimation iterations
+"Imaginary part of the energy in the leads (eV), as in the `_qc.dat` and `_dos.dat` of wannier90.x."
+const LEAD_BROADENING = 0.0005
+const DECIMATION_TOL = 1e-12              # size of the last correction to the end layers (eV)
 
 """
-    tran_transfer(H00, H01, ecmp) -> (T, T̄)
-
-López-Sancho/Rubio decimation for the lead transfer matrices at complex energy `ecmp`
-(port of `tran_transfer`; converges quadratically, errors after $(TRAN_NTERX) iterations).
+Enough doublings of the period for waves of energy `z` to die out. They travel at most
+bandwidth/Im z layers, to within a factor of order one; ten more doublings bring their amplitude
+far below rounding.
 """
-function tran_transfer(H00::Matrix{Float64}, H01::Matrix{Float64}, ecmp::ComplexF64)
-    n = size(H00, 1)
-    Id = Matrix{ComplexF64}(I, n, n)
-    t11 = (ecmp * I - H00) \ Id                            # (e − H00)⁻¹
-    tau = t11 * H01'
-    taut = t11 * H01
-    tot = copy(tau)
-    tsum = copy(taut)
-    tott = copy(taut)
-    tsumt = copy(tau)
-    for _ in 1:TRAN_NTERX
-        s1 = I - tau * taut - taut * tau
-        s2 = s1 \ Id
-        tau2 = s2 * (tau * tau)
-        taut2 = s2 * (taut * taut)
-        tot += tsum * tau2
-        tsum = tsum * taut2
-        tott += tsumt * taut2
-        tsumt = tsumt * tau2
-        tau, taut = tau2, taut2
-        conver = sum(abs, tau2)
-        conver2 = sum(abs, taut2)
-        (conver < 1e-7 && conver2 < 1e-7) && return tot, tott
-    end
-    error("tran_transfer: transfer matrix not converged")
+function _max_doublings(H00, H01, z::ComplexF64)
+    bandwidth = opnorm(H00, 1) + 2opnorm(H01, 1)
+    η = max(abs(imag(z)), 1e-12 * bandwidth, floatmin())
+    return ceil(Int, log2(max(bandwidth / η, 1.0))) + 10
 end
 
 """
-    tran_green(tot, tott, H00, H01, e; igreen) -> g
+    tran_transfer(H00, H01, ecmp) -> (T, Tbar)
 
-Green function at real energy `e` from the transfer matrices (port of `tran_green`):
-`igreen = 0` bulk g_nn, `1` surface g00 (right lead), `-1` dual surface ḡ00 (left lead).
+Transfer matrices at the complex energy `z = ecmp`: the decaying solutions of
+`T = (z − H00 − H01·T)⁻¹ H01†` and `Tbar = (z − H00 − H01†·Tbar)⁻¹ H01`.
+
+Eliminating every second layer leaves a chain of the same form with twice the period and weaker
+couplings α, β. The layers that end a half-chain keep all their corrections, and converge to
+`H00 + H01·T` and `H00 + H01†·Tbar`.
 """
-function tran_green(tot::Matrix{ComplexF64}, tott::Matrix{ComplexF64},
-                    H00::Matrix{Float64}, H01::Matrix{Float64}, e::Float64; igreen::Int=0)
-    n = size(H00, 1)
-    ehinv = if igreen == 1
-        e * I - H00 - H01 * tot
-    elseif igreen == -1
-        e * I - H00 - H01' * tott
-    elseif igreen == 0
-        e * I - H00 - H01 * tot - H01' * tott
-    else
-        error("tran_green: igreen must be -1, 0 or 1")
+function tran_transfer(H00::AbstractMatrix, H01::AbstractMatrix, ecmp::ComplexF64)
+    α, β = Matrix{ComplexF64}(H01), Matrix{ComplexF64}(H01')   # couplings to the next / previous
+    inner = Matrix{ComplexF64}(H00)                            # a layer deep in the chain
+    first_layer, last_layer = copy(inner), copy(inner)         # ends of right / left half-chain
+    max_doublings = _max_doublings(H00, H01, ecmp)
+    for _ in 1:max_doublings
+        g = lu!(ecmp * I - inner)
+        gα, gβ = g \ α, g \ β
+        via_next, via_previous = α * gβ, β * gα
+        first_layer .+= via_next
+        last_layer .+= via_previous
+        if sum(abs, via_next) + sum(abs, via_previous) < DECIMATION_TOL
+            return (ecmp * I - first_layer) \ Matrix{ComplexF64}(H01'),
+                   (ecmp * I - last_layer) \ Matrix{ComplexF64}(H01)
+        end
+        inner .+= via_next .+ via_previous
+        α, β = α * gα, β * gβ
     end
-    return Matrix{ComplexF64}(ehinv) \ Matrix{ComplexF64}(I, n, n)
+    error("tran_transfer: no convergence after $max_doublings doublings at E = $ecmp eV")
 end
 
 """
-    transport_bulk(H00, H01; win_min=-3.0, win_max=3.0, energy_step=0.01)
-        -> (energies, qc, dos)
+    tran_green(T, Tbar, H00, H01, e; igreen=0) -> G
 
-Landauer conductance T(E) (in units of 2e²/h) and Green-function DOS of the periodic chain
-with principal-layer blocks `H00`/`H01` (Fermi level already subtracted from `H00`'s
-diagonal), scanned over `win_min:energy_step:win_max` — the reference's `tran_bulk`.
+Green function of one layer at the real energy `e`: in the infinite chain (`igreen = 0`), at the
+surface of the right half-chain (`1`) or of the left one (`-1`).
 """
-function transport_bulk(H00::Matrix{Float64}, H01::Matrix{Float64};
-                        win_min::Float64=-3.0, win_max::Float64=3.0,
-                        energy_step::Float64=0.01)
-    n_e = floor(Int, (win_max - win_min) / energy_step) + 1
-    energies = [win_min + (n - 1) * energy_step for n in 1:n_e]
-    qc = Vector{Float64}(undef, n_e)
-    dos = Vector{Float64}(undef, n_e)
-    for (i, e) in enumerate(energies)
-        tot, tott = tran_transfer(H00, H01, e + TRAN_ETA)
-        gB = tran_green(tot, tott, H00, H01, e; igreen=0)
-        sLr = H01' * tott                       # Σ_L^r
-        sRr = H01 * tot                         # Σ_R^r
-        ΓL = im * (sLr - sLr')
-        ΓR = im * (sRr - sRr')
-        c1 = ΓL * gB * ΓR * gB'
-        qc[i] = real(tr(c1))
-        dos[i] = -imag(tr(gB)) / π
+function tran_green(T::AbstractMatrix, Tbar::AbstractMatrix, H00::AbstractMatrix,
+                    H01::AbstractMatrix, e::Float64; igreen::Int=0)
+    igreen in (-1, 0, 1) || error("tran_green: igreen must be -1, 0 or 1, got $igreen")
+    Ginv = Matrix{ComplexF64}(e * I - H00)
+    igreen >= 0 && mul!(Ginv, H01, T, -1, 1)
+    igreen <= 0 && mul!(Ginv, H01', Tbar, -1, 1)
+    return inv(Ginv)
+end
+
+"""
+    transport_bulk(H00, H01; win_min=-3.0, win_max=3.0, energy_step=0.01) -> (energies, qc, dos)
+
+Conductance `qc` (units of 2e²/h) and density of states per layer `dos` (states/eV) of the
+perfect chain, at energies from `win_min` to `win_max` (eV).
+"""
+function transport_bulk(H00::AbstractMatrix, H01::AbstractMatrix;
+                        win_min::Float64=-3.0, win_max::Float64=3.0, energy_step::Float64=0.01)
+    ne = floor(Int, (win_max - win_min) / energy_step + 1e-8) + 1   # keep win_max despite rounding
+    energies = [win_min + j * energy_step for j in 0:ne-1]
+    qc, dos = zeros(ne), zeros(ne)
+    @maybe_threads (ne >= THREAD_MIN) for i in 1:ne
+        qc[i], dos[i] = _transport_point(H00, H01, energies[i])
     end
     return energies, qc, dos
 end
 
-"""
-    transport_from_tb(lattice, irvec, Hr, centres, mp_grid;
-                      one_dim_axis=:z, fermi_energy, dist_cutoff=1500.0,
-                      dist_cutoff_mode="one_dim", hr_cutoff=0.0) -> (H00, H01, num_pl)
+"Conductance and density of states at one energy."
+function _transport_point(H00, H01, e::Float64)
+    # The leads are evaluated slightly off the real axis, the layer between them on it.
+    T, Tbar = tran_transfer(H00, H01, complex(e, LEAD_BROADENING))
+    G = tran_green(T, Tbar, H00, H01, e)
+    ΓL, ΓR = _broadening(H01' * Tbar), _broadening(H01 * T)
+    return _retr_prod(ΓL * G, ΓR * G'), -imag(tr(G)) / π
+end
 
-Assemble the principal-layer blocks from a real-space Wannier Hamiltonian (the reference's
-`tran_reduce_hr` + `tran_cut_hr_one_dim` + `tran_get_ht`): keep H(R) with R purely along the
-1D axis, zero elements beyond `dist_cutoff` (WF-centre distances, `one_dim` or full 3D mode),
-choose the principal-layer size from `hr_cutoff` decay, and tile H00/H01. The Fermi energy is
-subtracted from the H00 diagonal.
+_broadening(Σ) = im * (Σ - Σ')
+
+"""
+    transport_from_tb(lattice, irvec, Hr, centres, mp_grid; one_dim_axis=:z, fermi_energy,
+                      dist_cutoff=1000.0, dist_cutoff_mode="three_dim", hr_cutoff=0.0)
+        -> (H00, H01, P)
+
+Principal-layer blocks of the chain along the Cartesian axis `one_dim_axis`, from the
+Hamiltonian `Hr[m, n, ir]` (undivided by the degeneracy) and the Wannier centres (Å). A layer is
+`P` unit cells: the longest range that survives the cutoffs. Energies count from the Fermi
+energy.
+
+Elements between functions further apart than `dist_cutoff` (Å) or half the supercell are
+dropped, and so are elements below `hr_cutoff` (eV). The distance is taken along the axis if
+`dist_cutoff_mode` contains `one_dim`, else in space.
 """
 function transport_from_tb(lattice::Lattice, irvec::Vector{NTuple{3,Int}},
                            Hr::Array{ComplexF64,3}, centres::Matrix{Float64},
-                           mp_grid::NTuple{3,Int};
-                           one_dim_axis::Symbol=:z, fermi_energy::Float64,
-                           dist_cutoff::Float64=1000.0,
-                           dist_cutoff_mode::AbstractString="three_dim",
-                           hr_cutoff::Float64=0.0)
-    nw = size(Hr, 1)
-    dir = one_dim_axis === :x ? 1 : one_dim_axis === :y ? 2 : 3
-    # lattice vector parallel to the transport axis
-    onedv = 0
-    for i in 1:3
-        abs(abs(lattice.A[dir, i]) - norm(lattice.A[:, i])) < 1e-8 && (onedv = i)
-    end
-    onedv != 0 || error("transport: no lattice vector is parallel to one_dim_axis $one_dim_axis")
+                           mp_grid::NTuple{3,Int}; one_dim_axis::Symbol=:z,
+                           fermi_energy::Float64, dist_cutoff::Float64=1000.0,
+                           dist_cutoff_mode::AbstractString="three_dim", hr_cutoff::Float64=0.0)
+    axis = findfirst(==(one_dim_axis), (:x, :y, :z))
+    axis === nothing && error("transport: one_dim_axis must be x, y or z, got $one_dim_axis")
+    along = _chain_vector(lattice, axis)
+    a = lattice.A[:, along]
+    distance = occursin("one_dim", lowercase(dist_cutoff_mode)) ? (v -> abs(v[axis])) : norm
+    cutoff = min(dist_cutoff, mp_grid[along] * norm(a) / 2)
+    r = [SVector{3,Float64}(c) for c in eachcol(centres)]
 
-    irvec_max = maximum(r -> max(abs(r[1]), abs(r[2]), abs(r[3])), irvec) + 1
-    hr1 = zeros(nw, nw, 2irvec_max + 1)                    # index n1 + irvec_max + 1
-    two = filter(!=(onedv), 1:3)
-    for n1 in -irvec_max:irvec_max
-        for (ir, r) in enumerate(irvec)
-            if mod(n1 - r[onedv], mp_grid[onedv]) == 0 && r[two[1]] == 0 && r[two[2]] == 0
-                hr1[:, :, n1+irvec_max+1] = real.(Hr[:, :, ir])
-                break
-            end
+    # No pair of functions is within the cutoff beyond `reach` cells.
+    lo, hi = extrema(c -> c[axis], r)
+    reach = floor(Int, (cutoff + hi - lo) / norm(a)) + 1
+    ir_of = _cells_along_chain(irvec, along, mp_grid[along])
+    h = Dict{Int,Matrix{Float64}}()
+    for n in -reach:reach
+        hn = real(Hr[:, :, ir_of[mod(n, mp_grid[along])]])
+        for j in eachindex(r), i in eachindex(r)
+            # The slack keeps pairs exactly at the cutoff in spite of rounding.
+            distance(r[j] + n * a - r[i]) > cutoff + 1e-8 && (hn[i, j] = 0)
         end
+        maximum(abs, hn) > hr_cutoff && (h[n] = hn)
     end
+    P = maximum(abs, keys(h); init=0)
+    P > 0 || error("transport: no coupling between unit cells along $one_dim_axis is left " *
+                   "after dist_cutoff and hr_cutoff")
+    foreach(hn -> hn[abs.(hn) .< hr_cutoff] .= 0, values(h))
 
-    # distance cutoff between WF centres shifted by n1 lattice vectors
-    maxdist = mp_grid[onedv] * abs(lattice.A[dir, onedv]) / 2
-    dcut = min(dist_cutoff, maxdist)
-    for i in 1:nw, j in 1:nw, n1 in -irvec_max:irvec_max
-        d = if occursin("one_dim", dist_cutoff_mode)
-            abs(centres[dir, i] - centres[dir, j] + n1 * lattice.A[dir, onedv])
-        else
-            norm(centres[:, i] - centres[:, j] + n1 .* lattice.A[:, onedv])
-        end
-        d > dcut && (hr1[j, i, n1+irvec_max+1] = 0.0)
-    end
+    nw = length(r)
+    none = zeros(nw, nw)
+    H00 = _layer_block(n -> get(h, n, none), nw, P)
+    H01 = _layer_block(n -> get(h, n + P, none), nw, P)
+    return H00 - fermi_energy * I, H01, P
+end
 
-    # principal layer size from the H(R) decay
-    num_pl = 0
-    for n1 in -irvec_max:irvec_max
-        hmax = maximum(abs, @view hr1[:, :, n1+irvec_max+1])
-        if hmax > hr_cutoff
-            num_pl = max(num_pl, abs(n1))
-        else
-            hr1[:, :, n1+irvec_max+1] .= 0.0
-        end
-    end
-    for n1 in -num_pl:num_pl, i in 1:nw, j in 1:nw
-        abs(hr1[j, i, n1+irvec_max+1]) < hr_cutoff && (hr1[j, i, n1+irvec_max+1] = 0.0)
-    end
+"Index of the lattice vector parallel to the Cartesian `axis`."
+function _chain_vector(lattice::Lattice, axis::Int)
+    transverse = setdiff(1:3, axis)
+    along = findfirst(a -> all(<(1e-8), abs.(a[transverse])), collect(eachcol(lattice.A)))
+    along === nothing && error("transport: no lattice vector is parallel to one_dim_axis")
+    return along
+end
 
-    nbb = num_pl * nw
-    H00 = zeros(nbb, nbb)
-    H01 = zeros(nbb, nbb)
-    for j in 0:num_pl-1, i in 0:num_pl-1
-        H00[j*nw+1:(j+1)*nw, i*nw+1:(i+1)*nw] = hr1[:, :, i-j+irvec_max+1]
+"Positions in `irvec` of the cells n = 0…N−1 along the chain; H(R) is periodic in n with period N."
+function _cells_along_chain(irvec, along::Int, N::Int)
+    ir_of = Dict(mod(R[along], N) => ir for (ir, R) in enumerate(irvec)
+                 if all(i -> i == along || R[i] == 0, 1:3))
+    length(ir_of) == N || error("transport: the R vectors do not cover the $N cells of the chain")
+    return ir_of
+end
+
+"Matrix of P × P cells whose block (p, q) is `block(q − p)`."
+function _layer_block(block, nw::Int, P::Int)
+    H = Matrix{Float64}(undef, nw * P, nw * P)
+    for q in 0:P-1, p in 0:P-1
+        H[p*nw .+ (1:nw), q*nw .+ (1:nw)] = block(q - p)
     end
-    for j in 1:num_pl, i in 0:j-1
-        H01[(j-1)*nw+1:j*nw, i*nw+1:(i+1)*nw] = hr1[:, :, i-j+1+num_pl+irvec_max+1]
-    end
-    for i in 1:nbb
-        H00[i, i] -= fermi_energy
-    end
-    return H00, H01, num_pl
+    return H
 end
 
 """
-    translate_centres_home(centres, lattice, atoms_frac_mean) -> centres
+    translate_centres_home(centres, lattice, cfrac) -> Matrix
 
-Translate Cartesian WF centres into the home cell centred on the mean atomic position
-(the reference's `internal_translate_centres` with `automatic_translation`): fractional
-coordinates are shifted into `[c̄ − 0.5, c̄ + 0.5)`.
+Move each centre (3 × num_wann, Cartesian Å) by a lattice vector into the unit cell around the
+fractional point `cfrac`: every coordinate lies in `[c − 1/2, c + 1/2)`.
 """
-function translate_centres_home(centres::Matrix{Float64}, lattice::Lattice,
-                                cfrac::AbstractVector{Float64})
-    A = Matrix(lattice.A)
-    Ainv = inv(A)
-    out = similar(centres)
-    for n in 1:size(centres, 2)
-        rf = Ainv * centres[:, n]
-        rf .+= -floor.(rf .- (cfrac .- 0.5))
-        out[:, n] = A * rf
-    end
-    return out
+function translate_centres_home(centres::AbstractMatrix, lattice::Lattice, cfrac)
+    frac = lattice.A \ centres
+    return Matrix(centres - lattice.A * floor.(frac .- cfrac .+ 0.5))
 end
 
 """
@@ -207,19 +200,9 @@ function run_transport(model::Model, win::WinInput, res::WannierResult;
     haskey(win.raw, "fermi_energy") ||
         error("transport requires fermi_energy to be set")
     op = hamiltonian_operator(model, res)
-    # mean atomic position (fractional) for the automatic home-cell translation
-    atoms = get(win.blocks, "atoms_frac", nothing)
-    cfrac = zeros(3)
-    if atoms !== nothing
-        nat = 0
-        for ln in atoms
-            t = split(ln)
-            length(t) >= 4 || continue
-            nat += 1
-            cfrac .+= parse_f64.(t[2:4])
-        end
-        nat > 0 && (cfrac ./= nat)
-    end
+    # The home cell is centred on the mean atomic position (fractional).
+    sites = last.(parse_atoms(win))
+    cfrac = isempty(sites) ? zeros(3) : sum(sites) / length(sites)
     centres = translate_centres_home(res.spread.centres, model.lattice, cfrac)
     axis = Symbol(lowercase(strip(get(win.raw, "one_dim_axis", "z"))))
     H00, H01, _ = transport_from_tb(model.lattice, op.irvec, op.data[:, :, :, 1], centres,
@@ -254,9 +237,9 @@ function write_ht(path::AbstractString, H00::Matrix{Float64}, H01::Matrix{Float6
     return path
 end
 
-"Column-major 6F12.6 block writer (the reference's `(6F12.6)` format)."
+"Column-major 6F12.6 block writer as in the `_htB.dat` of wannier90.x."
 function _write_f126(io::IO, M::Matrix{Float64})
-    vals = vec(M)                                # column-major, (j,i) order as the reference
+    vals = vec(M)                                # column-major
     for start in 1:6:length(vals)
         stop = min(start + 5, length(vals))
         println(io, join((@sprintf("%12.6f", v) for v in vals[start:stop])))

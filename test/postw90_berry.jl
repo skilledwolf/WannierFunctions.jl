@@ -110,12 +110,109 @@ end
         @test real(kubo_A(res, 1, 2, 2)) ≈ 119.20666 atol = 1e-2      # ω=0.5
         @test imag(kubo_A(res, 1, 2, 2)) ≈ 156.15522 atol = 1e-2
         @test abs(imag(kubo_A(res, 1, 2, 1))) < 1e-8                   # Im σ_A(ω=0) = 0
+        # whole benchmark files (same mesh and frequencies): σ_A,xy, σ_S,zz and the joint DOS
+        column(dir, file, c) = [parse(Float64, split(l)[c]) for l in
+                                readlines(joinpath(REFROOT, dir, "benchmark", file))]
+        close_to(x, ref) = all(isapprox.(x, ref; rtol = 1e-6, atol = 1e-7))
+        nf = length(res.freqs)
+        @test close_to([real(kubo_A(res, 1, 2, f)) for f in 1:nf],
+                       column("testpostw90_fe_kubo_Axy", "Fe-kubo_A_xy.dat", 2))
+        @test close_to([imag(kubo_A(res, 1, 2, f)) for f in 1:nf],
+                       column("testpostw90_fe_kubo_Axy", "Fe-kubo_A_xy.dat", 3))
+        @test close_to([real(kubo_S(res, 3, 3, f)) for f in 1:nf],
+                       column("testpostw90_fe_kubo_Szz", "Fe-kubo_S_zz.dat", 2))
+        @test close_to([imag(kubo_S(res, 3, 3, f)) for f in 1:nf],
+                       column("testpostw90_fe_kubo_Szz", "Fe-kubo_S_zz.dat", 3))
+        @test close_to(res.jdos, column("testpostw90_fe_kubo_jdos", "Fe-jdos.dat", 2))
+        # structure: σ^H is a Hermitian tensor, absorption Re σ_S,ii ≥ 0, jdos ≥ 0, and the
+        # static anti-Hermitian part is real (no dissipation at ω = 0)
+        @test maximum(abs, res.H .- conj.(permutedims(res.H, (2, 1, 3)))) < 1e-9
+        @test all(real(kubo_S(res, i, i, f)) >= 0 for i in 1:3, f in 1:nf)
+        @test all(>=(0), res.jdos)
+        @test maximum(abs, imag.(res.AH[:, :, 1] .- transpose(res.AH[:, :, 1]))) < 1e-8
+        # misuse is refused instead of answered with zero or with A(R) = 0
+        @test_throws ErrorException optical_conductivity(bm; fermi_energy = 12.6279,
+                                                         kmesh = (2, 2, 2), adaptive = false)
+        seed = joinpath(tmp, "Fe")
+        win = read_win(seed * ".win")
+        h_only = BerryModel(WannierFunctions.read_chk_fmt(seed * ".chk.fmt"), read_eig(seed * ".eig"),
+                            nothing, WannierFunctions.KGrid(win.kpoints, win.mp_grid),
+                            WannierFunctions.Lattice(win.unit_cell))
+        @test_throws ErrorException optical_conductivity(h_only; fermi_energy = 12.6279,
+                                                         kmesh = (2, 2, 2))
+        @test_throws ErrorException gyrotropic(h_only; tasks = (:D0,), kmesh = (2, 2, 2),
+                                               fermi_energies = [12.6279], smr_width = 0.1)
+        @test_throws ErrorException berry_curvature_k(h_only, [0.1, 0.2, 0.3], 12.6279)
+        @test_throws ErrorException ahc_fermiscan(h_only; fermi_energies = [12.6279],
+                                                  kmesh = (2, 2, 2))
+        # what needs no connection still works
+        velocity_only = gyrotropic(h_only; tasks = (:C, :dos), kmesh = (2, 2, 2),
+                                   fermi_energies = [12.6279], smr_width = 0.1)
+        @test all(isfinite, velocity_only.C)
         # morb: same staged data
         mm = MorbModel(joinpath(tmp, "Fe"))
         M = orbital_magnetisation(mm; fermi_energy = 12.6279, kmesh = (10, 10, 10))
         @test abs(M[1]) < 1e-3
         @test abs(M[2]) < 1e-3
         @test M[3] ≈ 0.0431 atol = 1e-3                                # benchmark, μ_B/cell
+
+        # Traces F, G, Hh: the Hamiltonian-gauge pair sums against the Wannier-gauge trace
+        # formulas of LVTS12 written with dense matrices, for an occupation that does not
+        # follow the energy order; then invariance under a rotation of the Wannier gauge.
+        WF = WannierFunctions
+        function traces_wannier_gauge(kd, H, B, C, occ)
+            U, E, A, Ω = kd.U, kd.E, kd.A, kd.Ω̄
+            nw = length(E)
+            P = U * Diagonal(occ) * U'
+            X = map(1:3) do c            # empty ← occupied: i V_c[n,m]/(E_m − E_n)
+                U * [occ[n] == 0 && occ[m] == 1 ? im * kd.dHh[c][n, m] / (E[m] - E[n]) : 0im
+                     for n in 1:nw, m in 1:nw] * U'
+            end
+            F, G, Hh = zeros(3), zeros(3), zeros(3)
+            for i in 1:3
+                a, b = WF.ALPHA_A[i], WF.BETA_A[i]
+                Λ = im * (C[a, b] - C[a, b]')
+                Z = 2 * imag(tr(P * H * A[a] * P * A[b]))
+                F[i] = real(tr(P * Ω[i])) - 2 * imag(tr(A[a] * X[b] + X[a]' * A[b])) -
+                       2 * imag(tr(X[a]' * X[b]))
+                G[i] = real(tr(P * Λ)) - Z - 2 * imag(tr(X[a]' * B[b] - X[b]' * B[a])) -
+                       2 * imag(tr(X[a]' * H * X[b]))
+                Hh[i] = real(tr(P * H * Ω[i])) + Z -
+                        2 * imag(tr(H * A[a] * X[b] + H * X[a]' * A[b])) -
+                        2 * imag(tr(H * X[a]' * X[b]))
+            end
+            F, G, Hh
+        end
+        kf = SVector(0.13, 0.27, -0.41)
+        work = WF.BerryKWork(18)
+        kd, H, B, C = WF._morb_terms_setup(mm, kf, work)
+        occ = Float64.(isodd.(1:18) .| (1:18 .< 4))
+        fgh = WF._morb_terms_occ(kd, H, B, C, occ, WF.BerryKWork(18))
+        for (ours, dense) in zip(fgh, traces_wannier_gauge(kd, H, B, C, occ))
+            @test ours ≈ dense rtol = 1e-10
+        end
+        @test WF._curvature_occ!(WF.BerryKWork(18), kd, occ) ≈ fgh[1] rtol = 1e-12
+        W = Matrix(qr(randn(ComplexF64, 18, 18)).Q)
+        turn(O) = W' * O * W
+        kdW = (; kd.E, U = W' * kd.U, A = turn.(kd.A), Ω̄ = turn.(kd.Ω̄), kd.dHh)
+        fghW = WF._morb_terms_occ(kdW, turn(H), turn.(B), turn.(C), occ, WF.BerryKWork(18))
+        for (ours, turned) in zip(fgh, fghW)
+            @test ours ≈ turned rtol = 1e-9
+        end
+        @test maximum(norm(C[a, b] - C[b, a]') for a in 1:3, b in 1:3) < 1e-9 * norm(C[1, 2])
+
+        # Expanded minimal-image set: the scattered operator interpolates with a plain
+        # phase sum to the same H(k) as the Wigner–Seitz-distance sum on the original set.
+        chk = read_chk_fmt(joinpath(tmp, "Fe.chk.fmt"))
+        ws = ws_translate_dist(bm.irvec, chk.centres, bm.lattice, (2, 2, 2))
+        bmws = BerryModel(bm.lattice, bm.irvec, bm.ndegen, bm.Rcart, bm.Hr, bm.Ar, ws)
+        list, index = WF._expanded_rset(bm.irvec, ws)
+        @test any(images -> length(images) > 1, ws)
+        Hs = WF._scatter_ws(bm.Hr, bm.irvec, bm.ndegen, ws, index, length(list))
+        Hk = sum(cis(2π * dot(kf, R)) .* Hs[:, :, n] for (n, R) in enumerate(list))
+        @test Hk ≈ WF._ft_op(bmws, bm.Hr, kf) rtol = 1e-12
+        @test allunique(list) && all(index[R] == n for (n, R) in enumerate(list))
+        @test WF._expanded_rset(bm.irvec, nothing)[1] == bm.irvec
     else
         @test_skip false
     end
@@ -179,8 +276,26 @@ end
         out = shc_fermiscan(sm; fermi_energies = [6.0, 17.9, 26.0], kmesh = (15, 15, 15),
                             eigval_max = 30.0 + 2.0 / 3.0)
         @test abs(out[1]) < 1e-6                   # empty bands → zero
-        @test out[2] ≈ 1812.32 rtol = 1e-4         # oracle fermiscan at E_F=17.9
-        @test out[3] ≈ 244.09181 rtol = 1e-4       # at E_F=26.0
+        @test out[2] ≈ 1812.32 rtol = 1e-5         # benchmark fermiscan at E_F=17.9
+        @test out[3] ≈ 244.09181 rtol = 1e-5       # at E_F=26.0
+        # Even mesh: all 4³ points lie on the ab-initio grid, where the interpolated Kramers
+        # pairs are split by 1e-7 eV or less. The spin current must stay bounded there (a
+        # threshold below the splitting gives 7.7e4 at 17.9 eV).
+        even = shc_fermiscan(sm; fermi_energies = [17.9, 26.0], kmesh = (4, 4, 4),
+                             eigval_max = 30.0 + 2.0 / 3.0)
+        @test even[1] ≈ 1685.7682 rtol = 1e-5
+        @test even[2] ≈ 2127.8110 rtol = 1e-5
+        @test abs(even[1] - out[2]) < 0.15 * abs(out[2])     # coarse mesh, same magnitude
+        # A band exactly at E_F is empty: the static scan and the frequency scan at ω = 0
+        # agree there, and the level may be lowered slightly without any change.
+        WF = WannierFunctions
+        level = WF._berry_kdata(sm.bm, SVector(0.0, 0.0, 0.0)).E[9]
+        kw = (; kmesh = (2, 2, 2), adaptive = false, smr_width = 0.05)
+        at_level = shc_fermiscan(sm; fermi_energies = [level, level - 1e-9, level + 1e-9], kw...)
+        from_freq = shc_freqscan(sm; freqs = [0.0], fermi_energy = level, kw...)
+        @test at_level[1] ≈ real(from_freq[1]) rtol = 1e-12
+        @test at_level[1] ≈ at_level[2] rtol = 1e-12
+        @test abs(at_level[3] - at_level[1]) > 1e-6 * abs(at_level[1])
     else
         @test_skip false
     end

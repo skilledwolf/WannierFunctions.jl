@@ -91,6 +91,7 @@ shc = shc_tetra(sm; kmesh=(15,15,15), fermi_energies)                    # tetra
 
 sc = shift_current("seedname"; fermi_energy, freqs, kmesh=(25,25,25))    # σ_abc(0;ω,−ω)
 η  = injection_current(bm; freqs, fermi_energy, kmesh=(12,12,12), smr_width=0.1)
+# complex η_abc: real(η) linear (magnetic) injection, imag(η) circular photogalvanic effect
 kp = kdotp(bm; kpoint=[0,0.5,0], bands=[4,5])                            # Löwdin orders 0–2
 gy = gyrotropic(mm; tasks=(:D0,:Dw,:C,:K,:NOA,:dos), fermi_energies, freqs,
                 kmesh=(25,25,25), smr_width=0.1)

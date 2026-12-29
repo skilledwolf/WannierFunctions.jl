@@ -16,7 +16,7 @@ followed, and every known behavioural difference from the reference implementati
 ## Keyword policy
 
 The `.win` parser is **strict**: unknown keywords are an error with a did-you-mean
-suggestion, checked against a catalogue generated from the reference parser's own source.
+suggestion, checked against the keywords documented in the Wannier90 user guide.
 Keywords fall into three classes:
 
 - **Supported** — consumed with reference semantics (the large majority: the wannierise,
@@ -26,8 +26,7 @@ Keywords fall into three classes:
 - **Recognised but unsupported** — valid wannier90 keywords whose feature is not implemented
   here; these warn once and are ignored, so reference input decks still run.
 
-Notable keyword semantics matched to the reference (discovered from its source, not its
-documentation):
+Keyword semantics that the user guide does not spell out:
 
 - `berry_task`/`gyrotropic_task` match by **substring** (`eval_shc` enables shc; glued
   `-C-dos-D0` works); task lists split on `+`.
@@ -46,9 +45,9 @@ documentation):
   spreads match reference prints to ≤ 5·10⁻¹⁰.
 - `use_ws_distance` defaults to **true** (as in postw90) — an ~11% effect on transport
   coefficients in the validation set; disable explicitly to compare with older runs.
-- `transl_inv_full` phases and corrections act on the *expanded* minimal-image R-set (the
-  reference's `operator_wigner_setup`), matching its numerics exactly.
-- Γ-only mode runs the real-orthogonal reference algorithm (`wann_main_gamma`) and returns
+- `transl_inv_full` phases and corrections act on the *expanded* minimal-image R-set of
+  each pair of Wannier functions.
+- Γ-only mode runs the Jacobi rotations of a real gauge and returns
   exactly real gauges; the model-level API can optionally minimise over the full unitary
   group instead (marginally lower Ω, complex gauge).
 
@@ -59,20 +58,34 @@ Everything on this list is deliberate and documented; nothing else is known to d
 - **`tran_lcr` (lead–conductor–lead transport) is not implemented** — the one reference
   feature that is out of scope (no shipped oracle; dedicated NEGF codes serve this use case).
   `transport_mode = bulk` is fully supported and validated.
-- **Upstream bug (reported herein): `tran_read_ht`** — the reference v4-dev binary segfaults
-  on transport-from-file inputs; our `read_ht`/`transport_bulk` path works and was validated
-  against the reference's full pipeline instead.
-- **Upstream bug: Ryoo SHC with `shc_gamma = 2, 3`** — the reference accumulates the spin
-  σ-rotation across polarisations in `get_SAA_R`/`get_SBB_R` (get_oper.F90), mixing spin
-  components. We compute clean per-component values; results agree for `shc_gamma = 1`.
+- **Transport from `_htB.dat` files (`tran_read_ht`)** — the development version of
+  `wannier90.x` we compared with crashes on such inputs; `read_ht`/`transport_bulk` was validated
+  against its full pipeline instead.
+- **Ryoo SHC with `shc_gamma = 2, 3`** — the results of `postw90.x` differ, because spin
+  components appear to be mixed there. Results agree for `shc_gamma = 1`.
 - **Stengel–Spaldin functional**: the SS objective surface is a near-flat valley, so the
   *stopping point* depends on the convergence criterion even between two `wannier90.x` runs
   (13.845 vs 13.312 Å² on the reference test with different `conv_tol`). We validate state
   functions (objective and gradient at shared gauges, to 9–10 digits) rather than the
-  stopping point, and run the reference optimiser so trajectories track.
-- **Injection current** has no Fortran reference; it is cross-validated against WannierBerri
+  stopping point, and use the same iteration rules, so the trajectories track.
+- **Injection current** does not exist in postw90; it is cross-validated against WannierBerri
   on a shared tight-binding model. Agreement is at the ~10⁻⁴ level, limited by the two codes'
   degenerate-state regularisation conventions.
+- **Tetrahedron spin Hall conductivity** is not the number that `postw90.x` gives. On the Pt
+  10×10×10 test mesh the Fermi-energy scan differs by 0.6 to 4 % and the frequency scan by
+  up to 5 % for ω > 0; the ω = 0 point of the benchmark frequency scan (910) is not reproduced
+  (we get 1474). The mesh cell is divided into six tetrahedra around its shortest diagonal,
+  which is our own choice, and the result depends on such choices at the level of 1 % on this
+  mesh (another corner order of the same tetrahedra: up to 1.3 %; a longer diagonal: 10 to
+  25 %). Weights and cuts are checked by direct sampling of the same linear interpolants (see
+  `test/postw90_responses.jl`). `kubo_eigval_max` is not applied by the tetrahedron method.
+- **Spin Hall conductivity, Qiao method, near degeneracies**: the spin current contains a term
+  proportional to 1/(E_m − E_p) whose prefactor does not vanish when two interpolated bands
+  meet. Pairs closer than 10⁻⁷ eV are left out of it. Where the bands of a Kramers pair are split
+  by about that much (at the k-points of the ab-initio grid, hence on meshes that contain
+  them), the result depends on this threshold: the Pt benchmark with higher-order finite
+  differences on a 15³ mesh gives 1633.05 at 17.9 eV with 10⁻⁷ eV, as `postw90.x` does, and 628
+  with 10⁻⁶ eV. The Ryoo method has no such term.
 - **BoltzWann TDF** shows ≤ 10⁻⁴-relative deviations at isolated band-crossing energies
   (degenerate-band velocity conventions); all other BoltzWann outputs are identical to the
   last printed digit.
@@ -82,10 +95,18 @@ Everything on this list is deliberate and documented; nothing else is known to d
   `postw90.jl` prints a compact log rather than replicating the `.wpout` prose (its `.dat`
   files are the validated deliverables).
 
-## Feature-by-feature validation anchors
+## Validation
 
-The complete list of what was validated against which oracle, with numbers, lives in
-[Validation](validation.md); implementation-depth notes (conventions, oracle anchors, exact
-Fortran formats) are in the repository's `docs/reference-notes/` directory — one note per
-algorithm, including the parity audit (`parity-audit-2026.md`) and the gap-closing slate
-(`remaining-gaps-2026-07.md`).
+What was validated against which reference, with numbers, is in [Validation](validation.md).
+
+## Origin of the code
+
+The code is written from the papers cited in it, the Wannier90 user guide and the file formats.
+Behaviour that has to agree with the Wannier90 programs (file layouts, sampling rules, iteration and
+stopping rules) is fixed by comparison with their output files.
+
+This was not so from the start. About 2900 lines of the first versions, from July 2026, followed the
+Fortran source of Wannier90 closely. Wannier90 is under the LGPL (the GPL up to version 3.1), which
+does not fit the MIT licence of this package. In December 2026 these parts were removed and written
+again by AI agents that worked from a description of the task and the papers, without access to the
+Fortran source or the removed versions. The result was then compared with the Fortran source.

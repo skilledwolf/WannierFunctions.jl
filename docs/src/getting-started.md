@@ -165,7 +165,7 @@ know about the band structure:
   is the right tool (see [`examples/08` minimal](../../examples/08_dftk_bilayer_graphene_minimal.jl)).
 
 **3. The optimiser.** `algorithm = :rcg` (default) has a true convergence criterion and
-usually needs fewer iterations; `algorithm = :w90` reproduces the reference trajectory exactly
+usually needs fewer iterations; `algorithm = :w90` follows the `wannier90.x` trajectory to within rounding
 (what the CLI uses, and what you want when comparing gauge-dependent outputs against
 `wannier90.x`). From good projections both reach the same minimum; from poor ones either can end
 in a different local minimum, so check the spreads and centres.

@@ -1,5 +1,4 @@
 # Wannier90 output-file writers, byte-format compatible with the reference
-# (hamiltonian.F90 / plot.F90; see docs/reference-notes/file-formats.md §6-12).
 #
 # Precision by file (gotcha 2): _hr.dat = F12.6; _tb.dat = E15.8; _band.dat = E16.8.
 # H(R) is stored UNDIVIDED by ndegen (gotcha 4). Matrix rows print `j i` with j fast
@@ -46,7 +45,6 @@ function fortran_e(x::Real, w::Int, d::Int; edigits::Int=2)
 end
 
 # =============================================================================
-# _hr.dat  (hamiltonian.F90:631-692)
 # =============================================================================
 """
     write_hr(path, num_wann, irvec, ndegen, Hr; header)
@@ -125,7 +123,6 @@ function read_hr(path::AbstractString)
 end
 
 # =============================================================================
-# _tb.dat  (hamiltonian.F90:862-994)
 # =============================================================================
 """
     write_tb(path, lattice, num_wann, irvec, ndegen, Hr; header)
@@ -204,7 +201,6 @@ function write_tb(path::AbstractString, lattice, num_wann::Integer,
 end
 
 # =============================================================================
-# _band.dat  (plot.F90:1157-1172)
 # =============================================================================
 """
     write_band_dat(path, xvals, energies)
@@ -232,7 +228,6 @@ function write_band_dat(path::AbstractString, xvals::AbstractVector,
 end
 
 # =============================================================================
-# _band.kpt  (plot.F90:712-717)
 # =============================================================================
 """
     write_band_kpt(path, kpts; weight=1.0)
@@ -253,7 +248,6 @@ function write_band_kpt(path::AbstractString, kpts::Vector{<:AbstractVector};
 end
 
 # =============================================================================
-# _band.labelinfo.dat  (plot.F90:721-741)
 # =============================================================================
 """
     write_labelinfo(path, labels, idxs, xvals, kpts)

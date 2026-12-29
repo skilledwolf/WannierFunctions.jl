@@ -109,15 +109,27 @@ function scdm_amn(getu::Function, ng::NTuple{3,Int}, kfrac::AbstractVector,
     return A
 end
 
-# erfc via the standard Abramowitz–Stegun 7.1.26 rational approximation (|err| < 1.5e-7),
-# adequate for a smearing window and avoids a SpecialFunctions dependency.
+# Complementary error function to near machine precision. Below |x| = 2, erf comes from its
+# all-positive series 2/√π e^{−x²} Σ_n 2ⁿ x^{2n+1}/(2n+1)!!; above, erfc comes from Laplace's
+# continued fraction e^{−x²}/√π · 1/(x + ½/(x + 1/(x + 3⁄2/(x + …)))).
 function erfc_(x::Float64)
-    z = abs(x)
-    t = 1.0 / (1.0 + 0.5 * z)
-    e = t * exp(-z^2 - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 +
-        t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 +
-        t * (-0.82215223 + t * 0.17087277)))))))))
-    return x >= 0 ? e : 2.0 - e
+    x < 0 && return 2.0 - erfc_(-x)
+    isfinite(x) || return isnan(x) ? x : 0.0
+    if x < 2
+        term = total = x
+        n = 0
+        while term > eps(total)
+            n += 1
+            term *= 2x^2 / (2n + 1)
+            total += term
+        end
+        return 1.0 - 2 / sqrt(π) * exp(-x^2) * total
+    end
+    denominator = x
+    for n in 60:-1:1
+        denominator = x + n / (2 * denominator)
+    end
+    return exp(-x^2) / (sqrt(π) * denominator)
 end
 
 # --------------------------------------------------------------------------------------

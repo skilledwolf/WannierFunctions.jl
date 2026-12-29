@@ -1,17 +1,17 @@
 # Berry curvature and the intrinsic anomalous Hall conductivity, Wannier-interpolated.
 #
-# Follows postw90's berry module (Wang–Yates–Souza–Vanderbilt PRB 74, 195118 (2006);
-# Lopez–Vanderbilt–Thonhauser–Souza PRB 85, 014435 (2012)); exact conventions in
-# docs/reference-notes/berry-ahc.md. The occupied-manifold Berry curvature at each k is the
-# three-piece sum (axial packing i: 1=(y,z), 2=(z,x), 3=(x,y); α=alpha_A(i), β=beta_A(i)):
+# Wang–Yates–Souza–Vanderbilt PRB 74, 195118 (2006) [WYSV06];
+# Lopez–Vanderbilt–Thonhauser–Souza PRB 85, 014435 (2012) [LVTS12].
 #
-#   J0_i = Re Tr[f Ω̄_i]                                   (Ω̄ term)
-#   J1_i = −2( Im Tr[A_α J⁺_β] + Im Tr[J⁻_α A_β] )        (D–A term)
-#   J2_i = −2  Im Tr[J⁻_α J⁺_β]                            (D–D term)
+# The curvature of the occupied manifold is the sum of three traces (axial packing
+# i: 1=(y,z), 2=(z,x), 3=(x,y); (a,b) = (ALPHA_A[i], BETA_A[i])):
 #
-# with f the occupation matrix in the Wannier gauge, A the interpolated Berry connection,
-# Ω̄ its curl, and J± the energy-denominator (velocity/(E_m−E_n)) matrices. The AHC is the
-# k-average scaled by −10⁸ e²/(ħ V_cell) → S/cm.
+#   F_i = Re Tr[P Ω̄_i] − 2 Im Tr[A_a X_b + X_a† A_b] − 2 Im Tr[X_a† X_b]
+#
+# with P the projector on the occupied states, A the interpolated Berry connection, Ω̄ its
+# curl, and X_c the empty←occupied matrix i V_c/(E_m − E_n) built from the velocity V_c.
+# All traces are evaluated in the Hamiltonian gauge, where P is diagonal and X_c is an
+# (empty × occupied) block. The AHC is the k-average scaled by −10⁸ e²/(ħ V_cell) → S/cm.
 
 using LinearAlgebra
 using StaticArrays
@@ -57,6 +57,9 @@ geometry (from the `.mmn` connectivity, so slot order matches `chk.m_matrix`).
   NB this differs from the `_tb.dat` convention which uses −w_b b Im ln M̃_nn on the diagonal),
   then Hermitised: A ← (A + A†)/2.
 - Both transformed with `O(R) = (1/N_q) Σ_q e^{−i2πq·R} O(q)` on the Wigner–Seitz R-set.
+- `transl_inv_full = true`: A(R) from the translation-equivariant finite differences
+  (`_equivariant_berry_model`); the model then lives on the expanded minimal-image R-set
+  with all degeneracies 1 and `wsdist = nothing`.
 """
 function BerryModel(chk::Checkpoint, eig::Matrix{Float64}, bv::Union{Nothing,BVectors},
                     kgrid::KGrid, lattice::Lattice; use_ws_distance::Bool=false,
@@ -102,52 +105,13 @@ function BerryModel(chk::Checkpoint, eig::Matrix{Float64}, bv::Union{Nothing,BVe
         for c in 1:3
             Ar[:, :, :, c] = fourier_q_to_R((@view Aq[:, :, :, c]), kgrid, irvec)
         end
-    elseif bv !== nothing
-        # transl_inv_full (one-shell translation-invariant scheme): e^{ib·r₀} phases per
-        # element, canonical b-slots scattered onto the EXPANDED minimal-image R-set and
-        # FT'd separately with e^{−ib·R̃/2}, NO hermitisation, and the R = 0 diagonal
-        # replaced by the Wannier centres. The returned model lives on the expanded set
-        # (ndegen ≡ 1, wsdist = nothing): all downstream interpolation is a plain phase sum.
-        ws0 = use_ws_distance ?
-              ws_translate_dist(irvec, chk.centres, lattice, kgrid.mp_grid) : nothing
-        irvec90, idx90 = _pw90_rset(irvec, ws0)
-        nr90 = length(irvec90)
-        Rcart90 = [lattice.A * SVector{3,Float64}(r...) for r in irvec90]
-        Hr90 = _scatter_ws(Hr, irvec, ndegen, ws0, idx90, nr90)
-
-        r0 = [(chk.centres[c, i] + chk.centres[c, j]) / 2 for i in 1:nw, j in 1:nw, c in 1:3]
-        slot = _bvec_canonical_slots(bv)
-        Aq_b = zeros(ComplexF64, nw, nw, nk, bv.nntot, 3)
-        for q in 1:nk, b in 1:bv.nntot
-            w = bv.wb[b, q]
-            bb = SVector{3,Float64}(bv.bvec[1, b, q], bv.bvec[2, b, q], bv.bvec[3, b, q])
-            b0 = slot[b, q]
-            for j in 1:nw, i in 1:nw
-                core = cis(dot(bb, SVector(r0[i, j, 1], r0[i, j, 2], r0[i, j, 3]))) *
-                       chk.m_matrix[i, j, b, q]
-                for c in 1:3
-                    Aq_b[i, j, q, b0, c] += im * w * bb[c] * core
-                end
-            end
-        end
-        Ar90 = zeros(ComplexF64, nw, nw, nr90, 3)
-        for c in 1:3, b0 in 1:bv.nntot
-            Ab = fourier_q_to_R((@view Aq_b[:, :, :, b0, c]), kgrid, irvec)
-            Ab90 = _scatter_ws(Ab, irvec, ndegen, ws0, idx90, nr90)
-            bk1 = SVector(bv.bvec[1, b0, 1], bv.bvec[2, b0, 1], bv.bvec[3, b0, 1])
-            for ir in 1:nr90
-                ph2 = cis(-dot(bk1, Rcart90[ir]) / 2)
-                @views Ar90[:, :, ir, c] .+= ph2 .* Ab90[:, :, ir]
-            end
-        end
-        ir0 = idx90[(0, 0, 0)]
-        for c in 1:3, i in 1:nw
-            Ar90[i, i, ir0, c] = chk.centres[c, i]
-        end
-        return BerryModel(lattice, irvec90, ones(Int, nr90), Rcart90, Hr90, Ar90, nothing)
     end
     ws = use_ws_distance ?
          ws_translate_dist(irvec, chk.centres, lattice, kgrid.mp_grid) : nothing
+    if bv !== nothing && transl_inv_full
+        geo = _equivariant_geometry(chk, bv, lattice, irvec, ndegen, ws)
+        return _equivariant_berry_model(chk, kgrid, lattice, Hr, geo)
+    end
     return BerryModel(lattice, irvec, ndegen, Rcart, Hr, Ar, ws)
 end
 
@@ -170,62 +134,179 @@ function BerryModel(seedname::AbstractString)
         return BerryModel(chk, eig, bv, kgrid, lattice; use_ws_distance=win.use_ws_distance)
     end
     # H(R)-only model (no .mmn): enough for DOS, geninterp, band velocities, BoltzWann.
-    # Berry-connection quantities (AHC, Kubo, morb) will error on the empty A(R).
+    # Functions that need the Berry connection refuse such a model (`_require_connection`).
     return BerryModel(chk, eig, nothing, kgrid, lattice; use_ws_distance=win.use_ws_distance)
 end
 
 """
-Expanded (pw90) R-set: the union of all per-pair minimal-image vectors R+T from a
-`ws_translate_dist` table (reference `irvec_pw90`). Falls back to the plain WS set when
-`wsdist === nothing`.
+    _expanded_rset(irvec, wsdist) -> (list, index)
+
+Expanded lattice set: every distinct minimal-image vector of a `ws_translate_dist` table,
+in lexicographic order, and the lookup `index[R]` of its position. Without a table the
+Wigner–Seitz set itself is returned.
 """
-function _pw90_rset(irvec::Vector{NTuple{3,Int}}, wsdist)
-    wsdist === nothing && return copy(irvec), Dict(r => i for (i, r) in enumerate(irvec))
-    idx = Dict{NTuple{3,Int},Int}()
-    list = NTuple{3,Int}[]
-    for ir in eachindex(irvec), j in axes(wsdist, 2), i in axes(wsdist, 1)
-        for r̃ in wsdist[i, j, ir]
-            get!(idx, r̃) do
-                push!(list, r̃)
-                length(list)
-            end
-        end
-    end
-    return list, idx
+function _expanded_rset(irvec::Vector{NTuple{3,Int}}, wsdist)
+    list = wsdist === nothing ? copy(irvec) :
+           sort!(unique!([R for images in wsdist for R in images]))
+    return list, Dict(R => n for (n, R) in enumerate(list))
 end
 
 """
-Scatter O(R)/(ndegen·ndeg) onto the expanded R-set (reference `operator_wigner_setup`).
-The result is interpolated with a plain phase sum — no further degeneracy handling.
+    _scatter_ws(op, irvec, ndegen, wsdist, index, n) -> Array (nw, nw, n)
+
+Move an operator from the Wigner–Seitz set onto the expanded set: each `op[i,j,R]` is
+divided by `ndegen[R]` and shared equally among the minimal images of the pair. The result
+interpolates with a plain phase sum (all degeneracies 1).
 """
 function _scatter_ws(op::AbstractArray{ComplexF64,3}, irvec::Vector{NTuple{3,Int}},
-                     ndegen::Vector{Int}, wsdist, idx::Dict{NTuple{3,Int},Int}, nr90::Int)
+                     ndegen::Vector{Int}, wsdist, index::Dict{NTuple{3,Int},Int}, n::Int)
     nw = size(op, 1)
-    out = zeros(ComplexF64, nw, nw, nr90)
-    if wsdist === nothing
-        for ir in eachindex(irvec)
-            @views out[:, :, ir] .= op[:, :, ir] ./ ndegen[ir]
+    out = zeros(ComplexF64, nw, nw, n)
+    for ir in eachindex(irvec)
+        if wsdist === nothing
+            @views out[:, :, index[irvec[ir]]] .+= op[:, :, ir] ./ ndegen[ir]
+            continue
         end
-        return out
+        for j in 1:nw, i in 1:nw
+            images = wsdist[i, j, ir]
+            share = op[i, j, ir] / (ndegen[ir] * length(images))
+            for R in images
+                out[i, j, index[R]] += share
+            end
+        end
     end
+    return out
+end
+
+# ---------------------------------------------------------------------------------------
+# Translation-equivariant finite differences (Lihm et al., PRB 114, 225121, Eqs. 41, 44).
+#
+# For the pair (WF i in the home cell, WF j in cell R) the position operator is expanded
+# about the pair midpoint r̄ = (c_i + c_j + R)/2 instead of the origin,
+#   r − r̄ ≈ i Σ_b w_b b (e^{−ib·(r−r̄)} − 1),
+# so that matrix elements do not change when all centres are shifted by a common vector.
+# The midpoint must belong to the actual (minimal-image) copy of the pair, hence all
+# operators of this scheme live on the expanded set of `_expanded_rset`.
+# ---------------------------------------------------------------------------------------
+
+"One minimal-image copy of the Wannier pair (0 i | R j)."
+struct PairImage
+    i::Int
+    j::Int
+    ir::Int                      # position of the parent vector in the Wigner–Seitz set
+    slot::Int                    # position of the image in the expanded set
+    share::Float64               # 1/(ndegen · number of images)
+    mid::SVector{3,Float64}      # r̄ = (c_i + c_j + R)/2 (Cartesian)
+    rel::SVector{3,Float64}      # s = r̄ − R = (c_i + c_j − R)/2
+end
+
+_centre(centres::Matrix{Float64}, i::Int) = SVector(centres[1, i], centres[2, i], centres[3, i])
+
+"Midpoint r̄ and relative vector s = r̄ − R of the pair (0 i | R j), Cartesian."
+function _pair_midpoint(centres::Matrix{Float64}, i::Int, j::Int, Rcart::SVector{3,Float64})
+    csum = _centre(centres, i) + _centre(centres, j)
+    return (csum + Rcart) / 2, (csum - Rcart) / 2
+end
+
+"`at[b0, q]`: position at k-point q of the b-vector equal to the `b0`-th one of q = 1."
+function _bvec_positions(bv::BVectors)
+    nntot, nk = size(bv.wb)
+    scale = maximum(abs, bv.bvec)
+    at = zeros(Int, nntot, nk)
+    for q in 1:nk, b0 in 1:nntot
+        ref = @view bv.bvec[:, b0, 1]
+        b = findfirst(b -> maximum(abs, (@view bv.bvec[:, b, q]) .- ref) < 1e-6 * scale, 1:nntot)
+        b === nothing && error("k-point $q has no b-vector equal to b-vector $b0 of k-point 1")
+        at[b0, q] = b
+    end
+    return at
+end
+
+"""
+Everything the equivariant operators share: the expanded set, the list of pair images
+with their midpoints, and the b-vectors matched by value between k-points.
+"""
+function _equivariant_geometry(chk::Checkpoint, bv::BVectors, lattice::Lattice,
+                               irvec::Vector{NTuple{3,Int}}, ndegen::Vector{Int}, wsdist)
+    list, index = _expanded_rset(irvec, wsdist)
+    Rcart = [lattice.A * SVector{3,Float64}(R) for R in list]
+    nw = num_wann(chk)
+    images = PairImage[]
     for ir in eachindex(irvec), j in 1:nw, i in 1:nw
-        dl = wsdist[i, j, ir]
-        w = 1.0 / (ndegen[ir] * length(dl))
-        for r̃ in dl
-            out[i, j, idx[r̃]] += w * op[i, j, ir]
+        copies = wsdist === nothing ? (irvec[ir],) : wsdist[i, j, ir]
+        for R in copies
+            slot = index[R]
+            mid, rel = _pair_midpoint(chk.centres, i, j, Rcart[slot])
+            push!(images, PairImage(i, j, ir, slot, 1 / (ndegen[ir] * length(copies)), mid, rel))
+        end
+    end
+    bcart = [SVector(bv.bvec[1, b, 1], bv.bvec[2, b, 1], bv.bvec[3, b, 1]) for b in 1:bv.nntot]
+    return (; irvec, ndegen, wsdist, list, index, Rcart, images, centres=chk.centres,
+            at=_bvec_positions(bv), bcart, wb=bv.wb[:, 1])
+end
+
+"""
+Add `coef[a] · e^{i(b_rel·s + b_mid·r̄)} · Xr[i,j,R]` to `out[i,j,R̃,a]` for every pair
+image R̃ of R — the phase-and-scatter step common to all equivariant finite differences.
+"""
+function _add_images!(out::AbstractArray{ComplexF64,4}, Xr::Array{ComplexF64,3}, images,
+                      coef::SVector{3,ComplexF64}, b_rel::SVector{3,Float64},
+                      b_mid::SVector{3,Float64})
+    for p in images
+        x = (p.share * cis(dot(b_rel, p.rel) + dot(b_mid, p.mid))) * Xr[p.i, p.j, p.ir]
+        for a in 1:3
+            out[p.i, p.j, p.slot, a] += coef[a] * x
         end
     end
     return out
 end
 
 """
+Finite-difference part of ⟨0i| O (r−R)_a |Rj⟩ on the expanded set:
+`(i/N) Σ_{q,b} w_b b_a e^{ib·s_ij(R)} e^{−iq·R} raw(q,b)`. `raw!(Xq, b0)` fills the
+Wannier-gauge matrices ⟨u_q| O |u_{q+b}⟩ of all q for the `b0`-th b-vector.
+"""
+function _equivariant_fd(raw!::F, nw::Int, kgrid::KGrid, geo) where {F}
+    out = zeros(ComplexF64, nw, nw, length(geo.list), 3)
+    Xq = Array{ComplexF64,3}(undef, nw, nw, nkpt(kgrid))
+    for b0 in eachindex(geo.bcart)
+        raw!(Xq, b0)
+        b = geo.bcart[b0]
+        _add_images!(out, fourier_q_to_R(Xq, kgrid, geo.irvec), geo.images,
+                     (im * geo.wb[b0]) * b, b, zero(b))
+    end
+    return out
+end
+
+"""
+`BerryModel` of the equivariant scheme: A(R) from the phased overlaps with the diagonal of
+R = 0 set to the Wannier centres, H(R) scattered onto the expanded set (degeneracies 1).
+"""
+function _equivariant_berry_model(chk::Checkpoint, kgrid::KGrid, lattice::Lattice,
+                                  Hr::Array{ComplexF64,3}, geo)
+    nw = num_wann(chk)
+    overlaps!(Xq, b0) = for q in axes(Xq, 3)
+        @views Xq[:, :, q] .= chk.m_matrix[:, :, geo.at[b0, q], q]
+    end
+    Ar = _equivariant_fd(overlaps!, nw, kgrid, geo)
+    home = geo.index[(0, 0, 0)]
+    for a in 1:3, i in 1:nw
+        Ar[i, i, home, a] = chk.centres[a, i]
+    end
+    nR = length(geo.list)
+    H = _scatter_ws(Hr, geo.irvec, geo.ndegen, geo.wsdist, geo.index, nR)
+    return BerryModel(lattice, geo.list, ones(Int, nR), geo.Rcart, H, Ar, nothing)
+end
+
+"""
     BerryKWork(nw)
 
 Per-task scratch for the k-space interpolation kernels: the accumulation targets of
-`_berry_kdata!` (`H`, `dH`, `A`, `Ω̄`, `dHh`) plus the occupation-dependent buffers of
-`_imf_occ!`/`_imfgh_occ` (`f`, `Hh`, `JJp`, `JJm`, `occ`, `tmp`). Allocate one per chunk
-task (see `threaded_ksum`) and reuse it for every k-point in the chunk — the per-k kernels
-are then allocation-free apart from the eigendecomposition.
+`_berry_kdata!` (`H`, `dH`, `A`, `Ω̄`, `dHh`) plus the Hamiltonian-gauge quantities of the
+occupied-manifold traces (`Ah`, `Bh`, `Ωd`, `Λd`, see `_hgauge_connection!` and
+`_hgauge_orbital!`). Allocate one per chunk task (see `threaded_ksum`) and reuse it for
+every k-point in the chunk — the per-k kernels are then allocation-free apart from the
+eigendecomposition.
 """
 struct BerryKWork
     H::Matrix{ComplexF64}
@@ -233,19 +314,20 @@ struct BerryKWork
     A::Vector{Matrix{ComplexF64}}
     Ω̄::Vector{Matrix{ComplexF64}}
     dHh::Vector{Matrix{ComplexF64}}
-    Hh::Matrix{ComplexF64}                  # H in the Hamiltonian gauge (morb)
-    f::Matrix{ComplexF64}                   # occupation matrix in the Wannier gauge
-    JJp::Vector{Matrix{ComplexF64}}
-    JJm::Vector{Matrix{ComplexF64}}
+    Hh::Matrix{ComplexF64}                  # U diag(E) U† (morb setup)
+    Ah::Vector{Matrix{ComplexF64}}          # U† A_c U
+    Bh::Vector{Matrix{ComplexF64}}          # U† B_c U (morb)
+    Ωd::Matrix{Float64}                     # [n, i] = Re (U† Ω̄_i U)[n, n]
+    Λd::Matrix{Float64}                     # [n, i] = (U† Λ_i U)[n, n] (morb)
     occ::Vector{Float64}
     tmp::Matrix{ComplexF64}
 end
-BerryKWork(nw::Int) = BerryKWork(
-    zeros(ComplexF64, nw, nw), [zeros(ComplexF64, nw, nw) for _ in 1:3],
-    [zeros(ComplexF64, nw, nw) for _ in 1:3], [zeros(ComplexF64, nw, nw) for _ in 1:3],
-    [zeros(ComplexF64, nw, nw) for _ in 1:3], zeros(ComplexF64, nw, nw),
-    zeros(ComplexF64, nw, nw), [zeros(ComplexF64, nw, nw) for _ in 1:3],
-    [zeros(ComplexF64, nw, nw) for _ in 1:3], zeros(nw), zeros(ComplexF64, nw, nw))
+function BerryKWork(nw::Int)
+    mat() = zeros(ComplexF64, nw, nw)
+    three() = [mat() for _ in 1:3]
+    return BerryKWork(mat(), three(), three(), three(), three(), mat(), three(), three(),
+                      zeros(nw, 3), zeros(nw, 3), zeros(nw), mat())
+end
 
 "Interpolated k-space data shared by all Fermi levels at one k: E, U, A, Ω̄, rotated velocity."
 _berry_kdata(bm::BerryModel, kfrac::AbstractVector) =
@@ -285,7 +367,7 @@ function _berry_kdata!(w::BerryKWork, bm::BerryModel, kfrac::AbstractVector)
         end
     else
         # use_ws_distance: per-pair minimal-image phases; derivative and curl carry the
-        # SHIFTED Cartesian R (pw90common_fourier_R_to_k_new / _vec ws branches).
+        # Cartesian vector of the image, not of the Wigner–Seitz point.
         withA = size(bm.Ar, 4) == 3
         for ir in 1:length(bm.irvec)
             nd0 = bm.ndegen[ir]
@@ -356,125 +438,187 @@ function _ft_op!(O::Matrix{ComplexF64}, bm::BerryModel, Or::AbstractArray{Comple
     return O
 end
 
-"Occupied-manifold curvature (J0+J1+J2, Ų) at one Fermi level from shared k-data."
-_imf_kdata(kd, fermi_energy::Float64) = _imf_occ(kd, Float64.(kd.E .< fermi_energy))
-
-"As `_imf_kdata`, reusing `w`'s occupation/JJ buffers (the kdata buffers are untouched)."
-function _imf_kdata!(w::BerryKWork, kd, fermi_energy::Float64)
-    map!(e -> Float64(e < fermi_energy), w.occ, kd.E)
-    return _imf_occ!(w, kd, w.occ)
-end
-
-_imf_occ(kd, occ::Vector{Float64}) = _imf_occ!(BerryKWork(length(kd.E)), kd, occ)
-
-"""
-Build the J± energy-denominator matrices (velocity/(E_m−E_n) between occupied and empty
-states, rotated back to the Wannier gauge) into `JJp`/`JJm`, using `tmp` as gemm scratch.
-Shared by the Berry-curvature (`_imf_occ!`) and orbital-magnetisation (`_imfgh_occ`) traces.
-"""
-function _jj_matrices!(JJp, JJm, tmp, kd, occ::Vector{Float64})
-    E, U = kd.E, kd.U
-    nw = length(E)
-    for c in 1:3
-        Jp, Jm = JJp[c], JJm[c]
-        fill!(Jp, 0); fill!(Jm, 0)
-        for m in 1:nw, n in 1:nw
-            if occ[n] < 0.5 && occ[m] > 0.5                     # n empty, m occupied
-                Jp[n, m] = im * kd.dHh[c][n, m] / (E[m] - E[n])
-                Jm[m, n] = im * kd.dHh[c][m, n] / (E[n] - E[m])
-            end
-        end
-        mul!(tmp, U, Jp); mul!(Jp, tmp, U')
-        mul!(tmp, U, Jm); mul!(Jm, tmp, U')
-    end
-    return nothing
-end
-
-function _imf_occ!(w::BerryKWork, kd, occ::Vector{Float64})
-    U = kd.U
-    w.tmp .= U .* occ'                      # U · diag(occ)
-    mul!(w.f, w.tmp, U')                    # occupation matrix in the Wannier gauge
-    _jj_matrices!(w.JJp, w.JJm, w.tmp, kd, occ)
-    imf = MVector{3,Float64}(0, 0, 0)
-    for i in 1:3
-        α, β = ALPHA_A[i], BETA_A[i]
-        J0 = _retr_prod(w.f, kd.Ω̄[i])
-        J1 = -2.0 * (_imtr_prod(kd.A[α], w.JJp[β]) + _imtr_prod(w.JJm[α], kd.A[β]))
-        J2 = -2.0 * _imtr_prod(w.JJm[α], w.JJp[β])
-        imf[i] = J0 + J1 + J2
-    end
-    return SVector(imf)
-end
-
 """
     berry_curvature_k(bm, kfrac, fermi_energy) -> SVector{3,Float64}
 
-Occupied-manifold Berry curvature −2 Im f(k) (Ų, axial components yz/zx/xy) at one
-fractional k-point, as the J0+J1+J2 sum.
+Berry curvature summed over the occupied bands, −2 Im f(k) (Ų, axial components yz/zx/xy), at
+one fractional k-point.
 """
-berry_curvature_k(bm::BerryModel, kfrac::AbstractVector, fermi_energy::Float64) =
-    _imf_kdata(_berry_kdata(bm, kfrac), fermi_energy)
-
-"""
-    ahc_fermiscan(bm; fermi_energies, kmesh, adpt_kmesh=1, adpt_thresh=100.0) -> Matrix
-
-AHC (S/cm) for a list of Fermi energies (3 × nf matrix), with postw90's adaptive k-mesh
-refinement: any coarse point whose curvature norm exceeds `adpt_thresh` (Ų) at some Fermi
-level is re-evaluated on an `adpt_kmesh`³ sub-mesh centred on it (replacing the coarse value
-for the triggered levels only). `adpt_kmesh = 1` disables refinement.
-"""
-function ahc_fermiscan(bm::BerryModel; fermi_energies::Vector{Float64},
-                       kmesh::NTuple{3,Int}=(25, 25, 25),
-                       adpt_kmesh::Int=1, adpt_thresh::Float64=100.0)
-    nf = length(fermi_energies)
-    nktot = prod(kmesh)
-    db = SVector(1.0 / kmesh[1], 1.0 / kmesh[2], 1.0 / kmesh[3])
-    na = adpt_kmesh
-    # sub-mesh offsets centred on the coarse point (berry.F90:617-626)
-    adkpt = [SVector(db[1] * ((i + 0.5) / na - 0.5),
-                     db[2] * ((j + 0.5) / na - 0.5),
-                     db[3] * ((k + 0.5) / na - 0.5))
-             for i in 0:na-1 for j in 0:na-1 for k in 0:na-1]
-
-    kl = [SVector(i / kmesh[1], j / kmesh[2], k / kmesh[3])
-          for i in 0:kmesh[1]-1 for j in 0:kmesh[2]-1 for k in 0:kmesh[3]-1]
-    kw = 1.0 / nktot
-    nw = num_wann(bm)
-    states = threaded_ksum(
-        (st, idx) -> _ahc_kpoint!(st, bm, kl[idx], fermi_energies, adkpt, na, kw, adpt_thresh),
-        () -> (work=BerryKWork(nw), acc=zeros(3, nf), ladpt=falses(nf)),
-        nktot)
-    imf_tot = sum(st.acc for st in states)
-    fac = -1.0e8 * ELEM_CHARGE_SI^2 / (HBAR_SI * cell_volume(bm.lattice))
-    return fac .* imf_tot
+function berry_curvature_k(bm::BerryModel, kfrac::AbstractVector, fermi_energy::Float64)
+    _require_connection(bm, "berry_curvature_k")
+    return _curvature_kdata(_berry_kdata(bm, kfrac), fermi_energy)
 end
 
-# Per-k body of ahc_fermiscan (top-level: closure-boxing hazard in threaded bodies).
-function _ahc_kpoint!(st, bm::BerryModel, kf::SVector{3,Float64}, efs::Vector{Float64},
-                      adkpt::Vector{SVector{3,Float64}}, na::Int, kw::Float64,
-                      adpt_thresh::Float64)
-    kd = _berry_kdata!(st.work, bm, kf)
-    ladpt = st.ladpt
-    fill!(ladpt, false)
-    for (ife, ef) in enumerate(efs)
-        imf = _imf_kdata!(st.work, kd, ef)
-        if na > 1 && norm(imf) > adpt_thresh
-            ladpt[ife] = true                           # coarse value discarded
-        else
-            @views st.acc[:, ife] .+= imf .* kw
-        end
+"Occupied-manifold curvature F (Å², axial components) at one Fermi level from shared k-data."
+_curvature_kdata(kd, fermi_energy::Float64) = _curvature_occ(kd, Float64.(kd.E .< fermi_energy))
+
+"As `_curvature_kdata`, reusing `w`'s buffers (the kdata buffers are untouched)."
+function _curvature_kdata!(w::BerryKWork, kd, fermi_energy::Float64)
+    map!(e -> Float64(e < fermi_energy), w.occ, kd.E)
+    return _curvature_occ!(w, kd, w.occ)
+end
+
+_curvature_occ(kd, occ::Vector{Float64}) = _curvature_occ!(BerryKWork(length(kd.E)), kd, occ)
+
+# Shared by all response functions: D_nm = (U†∂H U)_nm/(E_m − E_n) is set to zero for closer
+# pairs. Most quantities do not depend on the value, because D of a degenerate pair drops out
+# or is multiplied by the gap. The exception is the spin current of the Qiao method (`_shc_js`
+# in shc.jl), which contains the term (σH − σ·diag(E))·D: the factor in front does not vanish
+# with the gap, since σ and σH are interpolated separately. Where the interpolated bands of a
+# Kramers pair come closer than about 1e-6 eV (they do at k-points of the ab-initio grid) that
+# term is large and the result follows the threshold: for the Pt test data at E_F = 17.9 eV
+# the conductivity on a 15³ mesh (higher-order finite differences) is 1633 with 1e-7 and 628
+# with 1e-6; on a 4³ mesh (first-order data) 77370 with 1e-8 and 1693 with 1e-7 … 1e-4. The
+# Ryoo method has no such term. 1e-7 is the value with which the stored benchmark results of
+# the Qiao method are reproduced; it is not a converged choice for such models.
+"Pairs of bands closer than this (eV) are treated as degenerate: no interband coupling."
+const DEGENERATE_GAP = 1.0e-7
+
+"Error unless the model has the position matrix A(R); without it A would silently count as 0."
+_require_connection(bm, who::AbstractString) = size(bm.Ar, 4) == 3 ||
+    error("$who: the model has no Berry connection A(R) (no .mmn file or position matrix)")
+
+"Diagonal of `U† O U` (real part) written into `d`, with `tmp` as scratch."
+function _rotated_diagonal!(d::AbstractVector{Float64}, O::Matrix{ComplexF64},
+                            U::Matrix{ComplexF64}, tmp::Matrix{ComplexF64})
+    mul!(tmp, O, U)
+    for n in eachindex(d)
+        d[n] = real(dot(view(U, :, n), view(tmp, :, n)))
     end
-    if any(ladpt)
-        kwa = kw / na^3
-        for off in adkpt
-            kda = _berry_kdata!(st.work, bm, kf + off)
-            for (ife, ef) in enumerate(efs)
-                ladpt[ife] || continue
-                @views st.acc[:, ife] .+= _imf_kdata!(st.work, kda, ef) .* kwa
+    return d
+end
+
+"`out = U† O U`, with `tmp` as scratch."
+function _rotate!(out::Matrix{ComplexF64}, O::Matrix{ComplexF64}, U::Matrix{ComplexF64},
+                  tmp::Matrix{ComplexF64})
+    mul!(tmp, U', O)
+    return mul!(out, tmp, U)
+end
+
+"""
+Occupation-independent part of the curvature traces: the connection in the Hamiltonian
+gauge, `w.Ah[c] = U† A_c U`, and the band-diagonal curl `w.Ωd[n,i] = Re (U† Ω̄_i U)[n,n]`.
+"""
+function _hgauge_connection!(w::BerryKWork, kd)
+    for c in 1:3
+        _rotate!(w.Ah[c], kd.A[c], kd.U, w.tmp)
+        _rotated_diagonal!(view(w.Ωd, :, c), kd.Ω̄[c], kd.U, w.tmp)
+    end
+    return w
+end
+
+"""
+    _curvature_sum(w, kd, occ) -> SVector{3}
+
+Curvature traces of LVTS12 Eq. 51 for the occupation `occ` (0/1 per band, any order), after
+`_hgauge_connection!`. In the Hamiltonian gauge X_c[n,m] = i V_c[n,m]/(E_m − E_n) couples an
+empty band n to an occupied band m, so each trace is a sum over such pairs:
+
+    F_i = Σ_m^occ Ω̄_i[m,m] − 2 Im Σ_{n,m} ( A_a[m,n] X_b[n,m] + X_a[n,m]* (A_b[n,m] + X_b[n,m]) )
+"""
+function _curvature_sum(w::BerryKWork, kd, occ::AbstractVector{Float64})
+    E = kd.E
+    nw = length(E)
+    return SVector{3,Float64}(ntuple(3) do i
+        a, b = ALPHA_A[i], BETA_A[i]
+        Aa, Ab, Va, Vb = w.Ah[a], w.Ah[b], kd.dHh[a], kd.dHh[b]
+        F = 0.0
+        for m in 1:nw
+            occ[m] == 0 && continue
+            F += w.Ωd[m, i]
+            for n in 1:nw
+                gap = E[m] - E[n]
+                (occ[n] != 0 || abs(gap) < DEGENERATE_GAP) && continue
+                Xa, Xb = im * Va[n, m] / gap, im * Vb[n, m] / gap
+                F -= 2 * imag(Aa[m, n] * Xb + conj(Xa) * (Ab[n, m] + Xb))
             end
         end
+        F
+    end)
+end
+
+"""
+    _curvature_occ!(work, kd, occ) -> SVector{3}
+
+Berry curvature (Å², axial components) summed over the bands with `occ == 1`.
+"""
+function _curvature_occ!(w::BerryKWork, kd, occ::AbstractVector{Float64})
+    _hgauge_connection!(w, kd)
+    return _curvature_sum(w, kd, occ)
+end
+
+"""
+Curvature of the occupied manifold at `kf` for every Fermi energy, written into `F[:, f]`.
+With `only` given, restricted to the Fermi energies flagged there (others are left alone).
+"""
+function _curvature_fermi!(F::AbstractMatrix{Float64}, w::BerryKWork, bm::BerryModel,
+                     kf::SVector{3,Float64}, fermi_energies::Vector{Float64},
+                     only::Union{Nothing,Vector{Bool}}=nothing)
+    kd = _berry_kdata!(w, bm, kf)
+    _hgauge_connection!(w, kd)
+    for (f, ef) in enumerate(fermi_energies)
+        only === nothing || only[f] || continue
+        map!(e -> Float64(e < ef), w.occ, kd.E)
+        F[:, f] = _curvature_sum(w, kd, w.occ)
     end
-    return nothing
+    return F
+end
+
+"Refinement criterion of `ahc_fermiscan`: |F| above the threshold (both in Å²)."
+_is_steep(F, thresh::Float64) = norm(F) > thresh
+
+"""
+Add the curvature at the mesh point `kf` to `st.acc`. Where it is large for some Fermi
+energy (norm above `thresh`, Å²), the value for that Fermi energy is replaced by the average
+over `nsub³` points that fill the mesh cell centred on `kf` (centres of the sub-cells).
+"""
+function _ahc_kpoint!(st, bm::BerryModel, kf::SVector{3,Float64}, kmesh::NTuple{3,Int},
+                      fermi_energies::Vector{Float64}, nsub::Int, thresh::Float64)
+    F, Fsub, steep = st.F, st.Fsub, st.steep
+    _curvature_fermi!(F, st.work, bm, kf, fermi_energies)
+    for f in eachindex(steep)
+        steep[f] = nsub > 1 && _is_steep(view(F, :, f), thresh)
+    end
+    if any(steep)
+        cell = SVector(1 / kmesh[1], 1 / kmesh[2], 1 / kmesh[3])
+        fill!(st.mean, 0)
+        for s1 in 1:nsub, s2 in 1:nsub, s3 in 1:nsub
+            offset = (SVector(s1, s2, s3) .- 0.5) ./ nsub .- 0.5
+            _curvature_fermi!(Fsub, st.work, bm, kf + offset .* cell, fermi_energies, steep)
+            st.mean .+= Fsub ./ nsub^3
+        end
+        for f in eachindex(steep)
+            steep[f] && (F[:, f] = view(st.mean, :, f))
+        end
+    end
+    st.acc .+= F
+    return st
+end
+
+"""
+    ahc_fermiscan(bm; fermi_energies, kmesh, adpt_kmesh=1, adpt_thresh=100.0) -> Matrix (3 × nf)
+
+Intrinsic anomalous Hall conductivity (S/cm, axial components x/y/z per column) for a list
+of Fermi energies, σ_i = −(e²/ħ) ∫ d³k/(2π)³ F_i (WYSV06), on the uniform mesh
+k = (i/N₁, j/N₂, l/N₃). Mesh points whose curvature exceeds `adpt_thresh` (Å²) are refined
+on an `adpt_kmesh`³ sub-mesh, separately for each Fermi energy (`adpt_kmesh = 1`: never).
+"""
+function ahc_fermiscan(bm::BerryModel; fermi_energies::Vector{Float64},
+                       kmesh::NTuple{3,Int}=(25, 25, 25), adpt_kmesh::Int=1,
+                       adpt_thresh::Float64=100.0)
+    _require_connection(bm, "ahc_fermiscan")
+    nf = length(fermi_energies)
+    nw = num_wann(bm)
+    kpoints = vec([SVector(i / kmesh[1], j / kmesh[2], l / kmesh[3])
+                   for l in 0:kmesh[3]-1, j in 0:kmesh[2]-1, i in 0:kmesh[1]-1])
+    states = threaded_ksum(
+        (st, ik) -> _ahc_kpoint!(st, bm, kpoints[ik], kmesh, fermi_energies, adpt_kmesh,
+                                 adpt_thresh),
+        () -> (work=BerryKWork(nw), acc=zeros(3, nf), F=zeros(3, nf), Fsub=zeros(3, nf),
+               mean=zeros(3, nf), steep=fill(false, nf)),
+        length(kpoints))
+    unit = -1.0e8 * ELEM_CHARGE_SI^2 / (HBAR_SI * cell_volume(bm.lattice))
+    return (unit / length(kpoints)) .* sum(st.acc for st in states)
 end
 
 """

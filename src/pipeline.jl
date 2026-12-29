@@ -7,7 +7,9 @@
 
 Outcome of a full wannierisation. `U` is the final square gauge (num_wann × num_wann × nkpt);
 `eig_interp` are the per-k energies to Fourier-interpolate (the DFT eigenvalues for the isolated
-case, or the disentangled subspace eigenvalues), both num_wann × nkpt.
+case, or the disentangled subspace eigenvalues), both num_wann × nkpt. After a symmetry-adapted
+disentanglement the rows of `U` refer to a symmetric basis of the subspace, not to its energy
+eigenstates; use `build_hr(model, result, irvec)`, which is right in every case.
 """
 struct WannierResult
     U::Array{ComplexF64,3}
@@ -114,6 +116,23 @@ function band_gauge(model::Model, result::WannierResult)
 end
 
 """
+    build_hr(model, result, irvec) -> (Hr, Hk)
+
+Wannier-gauge Hamiltonian of a finished wannierisation, at the mesh k-points and in real space.
+After disentanglement H(k) = C† diag(ε_k) C with the complete gauge C of [`band_gauge`](@ref), which
+does not depend on the basis chosen inside the optimal subspace.
+"""
+function build_hr(model::Model, result::WannierResult, irvec::Vector{NTuple{3,Int}})
+    result.disentangled || return build_hr(result.U, result.eig_interp, model.kgrid, irvec)
+    gauge = band_gauge(model, result)
+    Hk = stack(axes(result.U, 3)) do k
+        C = gauge.coefficients[k]
+        C' * (model.eig[gauge.band_indices[k], k] .* C)
+    end
+    return fourier_q_to_R(Hk, model.kgrid, irvec), Hk
+end
+
+"""
     run_wannier(model; win_min=-Inf, win_max=Inf, froz_min=-Inf, froz_max=nothing,
                 dis_num_iter=200, dis_mix_ratio=0.5, algorithm=:rcg,
                 num_iter=(algorithm === :rcg ? 1000 : 100), verbose=false) -> WannierResult
@@ -122,7 +141,7 @@ Keyword-first full pipeline. Disentangles first when `num_bands > num_wann` (usi
 energy windows, eV), then localises. `algorithm` selects the spread minimiser: `:rcg` (Riemannian
 conjugate gradient with a true convergence criterion, for which `num_iter` is only a maximum — the
 native default) or `:w90` (the
-reference-faithful Wannier90 optimiser, fixed `num_iter` sweeps).
+iterates of `wannier90.x` to within rounding, fixed `num_iter`).
 
 The `run_wannier(model, win::WinInput)` / `run_wannier(seedname)` methods drive everything from a
 parsed `.win` instead and default to `:w90` for drop-in parity with `wannier90.x`.
@@ -146,7 +165,7 @@ function run_wannier(model::Model;
     end
 end
 
-"Compat method: drive the pipeline from a parsed `.win` (reference-faithful `:w90` optimiser)."
+"Compat method: drive the pipeline from a parsed `.win` (`:w90` optimiser)."
 function run_wannier(model::Model, win::WinInput; verbose::Bool=false, sitesym=nothing)
     # Optional :w90-path localisation controls from the .win.
     lopts = Dict{Symbol,Any}()
@@ -167,10 +186,9 @@ function run_wannier(model::Model, win::WinInput; verbose::Bool=false, sitesym=n
     # the Ω_C objective + gradient. Active when slwf_num < num_wann.
     slwf = _slwf_from_win(win, model)
     # Stengel–Spaldin functional: alternative single-point objective. It stays on the :w90
-    # optimiser so the trajectory (and thus the minimum basin — the SS surface has several)
-    # tracks the reference run. Guiding centres only steer the per-k log branch cut, which the
-    # single-point objective does not evaluate — drop them (the reference's SS branch likewise
-    # ignores the sheets).
+    # optimiser, because its surface has several minima and the path decides which one is reached.
+    # Guiding centres only steer the per-k log branch cut, which the single-point objective does
+    # not evaluate — drop them.
     if _getbool(win.raw, "use_ss_functional", false)
         lopts[:ss] = ss_data(model.bvectors)
         delete!(lopts, :guides)
@@ -178,22 +196,30 @@ function run_wannier(model::Model, win::WinInput; verbose::Bool=false, sitesym=n
     if slwf !== nothing || sitesym !== nothing
         algo, ni = :rcg, max(win.num_iter, 2000)      # SLWF+C / site_symmetry use the :rcg path
     elseif win.gamma_only
-        # real-orthogonal Jacobi sweeps (wann_main_gamma) — real gauge, real WFs. Guiding
-        # centres do not steer the sweeps, only the centre log-branch bookkeeping (the driver
-        # mirrors the reference: ignored for the orthorhombic 3-b case, sheets otherwise).
+        # Jacobi sweeps over real rotations: real gauge, real WFs. Guiding centres do not steer
+        # the sweeps, only the log branch of the centres.
         algo, ni = :gamma, win.num_iter
         (haskey(lopts, :ss) || haskey(lopts, :precond)) &&
             error("gamma_only does not support use_ss_functional / precond")
     else
         algo, ni = :w90, win.num_iter
     end
+    # Step and convergence keywords; the :rcg route above keeps its own.
+    if algo != :rcg
+        lopts[:conv_tol] = _getfloat(win.raw, "conv_tol", CONV_TOL_DEFAULT)
+        lopts[:conv_window] = _getint(win.raw, "conv_window", -1)
+    end
+    if algo == :w90
+        lopts[:trial_step] = _getfloat(win.raw, "trial_step", 2.0)
+        lopts[:num_cg_steps] = _getint(win.raw, "num_cg_steps", 5)
+    end
     if model.num_bands > model.num_wann
         # win-aware disentanglement (honours dis_spheres / dis_froz_proj / dis_proj_* / windows;
         # with site_symmetry, the constrained Ω_I minimiser keeps the subspaces symmetry-adapted)
         dis = disentangle(model, win; verbose=verbose, sitesym=sitesym, gamma=win.gamma_only)
         # After disentanglement the gauge is square: the localisation phase symmetrises in the
-        # Wannier representation (the reference's replace_d_matrix_band).
-        sitesym === nothing || (lopts[:sitesym] = replace_d_matrix_band(sitesym))
+        # Wannier representation.
+        sitesym === nothing || (lopts[:sitesym] = wannier_only(sitesym))
         res = localize(dis.U0, dis.Mrot0, model.bvectors;
                        num_iter=ni, algorithm=algo, verbose=verbose, slwf=slwf, lopts...)
         return WannierResult(res.U, res.Mrot, dis.eigval_opt, res.spread, true, dis.omega_I,
@@ -255,7 +281,7 @@ function interpolate(model::Model, result::WannierResult, kpts::Vector{SVector{3
         error("no band energies available for interpolation (isolated case without .eig)")
     if use_ws_distance
         irvec, ndegen = wigner_seitz(model.lattice, model.kgrid.mp_grid)
-        Hr, _ = build_hr(result.U, result.eig_interp, model.kgrid, irvec)
+        Hr, _ = build_hr(model, result, irvec)
         return interpolate_bands_ws(Hr, irvec, ndegen, result.spread.centres,
                                     model.lattice, model.kgrid.mp_grid, kpts)
     end

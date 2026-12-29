@@ -6,10 +6,18 @@ starting work; follow it without being re-told.
 
 ## Project
 
-A modern, greenfield reimplementation of [Wannier90](https://github.com/wannier-developers/wannier90):
+A modern Julia implementation, file-compatible with [Wannier90](https://github.com/wannier-developers/wannier90):
 maximally-localized Wannier functions and Wannier interpolation, rebuilt for 2026 with a
 high-performance core and user-friendliness as a first-class goal. Correctness is defined by
 numerical agreement with the reference Wannier90 test suite.
+
+## Origin of the code
+
+This package is MIT-licensed; Wannier90 is LGPL (GPL up to version 3.1). Do not read, translate or
+paraphrase the source of Wannier90 or of other copyleft codes (postw90, WannierBerri, pw2wannier90)
+when writing code, comments or notes here. Work from the papers, the Wannier90 user guide, the file
+formats and the numbers in the test-suite outputs. If someone must look into that source to settle
+a convention, they write down the convention as a fact, and someone else writes the code.
 
 ## How to work
 

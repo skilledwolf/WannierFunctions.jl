@@ -1,6 +1,6 @@
 # Spin expectation values on Wannier-interpolated bands (postw90's spin module): the total
 # spin magnetic moment and per-band ⟨σ·n̂⟩_nk (used for the spin-decomposed DOS and for
-# band-structure colouring). Exact conventions in docs/reference-notes/spin-module.md.
+# colouring bands by spin).
 #
 # The operator is the Pauli vector σ (eigenvalues in [−1, 1], no ħ/2 and no g-factor);
 # the moment is m = −(1/N_k) Σ_k Σ_{n: ε_nk < E_F} ⟨σ⟩_nk in Bohr magnetons per cell.
@@ -90,7 +90,8 @@ end
     spin_moment(sm; fermi_energy, kmesh=(25,25,25)) -> (; moment, theta, phi)
 
 Total spin magnetic moment (Bohr magnetons per cell) and its polar/azimuthal angles in
-degrees (postw90 convention: θ = acos(m_z/|m|), φ = atan(m_y/m_x) — plain atan, as in pwscf).
+degrees: θ is the polar angle, φ the azimuth folded into (−90, 90], so that `m` and `−m` have the
+same φ (the convention of postw90's printed output). An angle that is undefined is 0.
 Occupations are the T = 0 step with strict ε < E_F.
 """
 function spin_moment(sm::SpinModel; fermi_energy::Float64, kmesh::NTuple{3,Int}=(25, 25, 25))
@@ -103,9 +104,15 @@ function spin_moment(sm::SpinModel; fermi_energy::Float64, kmesh::NTuple{3,Int}=
         () -> (work=BerryKWork(nw), acc=MVector{3,Float64}(0, 0, 0)),
         nktot)
     m = -SVector(sum(st.acc for st in states)) / nktot
-    theta = acosd(m[3] / norm(m))
-    phi = atand(m[2] / m[1])
+    theta = atand(hypot(m[1], m[2]), m[3])
+    phi = _folded_azimuth(m[1], m[2])
     return (; moment=m, theta, phi)
+end
+
+"Azimuth (degrees) of the in-plane axis through (x, y), in (−90, 90]."
+function _folded_azimuth(x::Float64, y::Float64)
+    x == 0 && return y == 0 ? 0.0 : 90.0
+    return atand(y / x)
 end
 
 function _spin_moment_k(sm::SpinModel, kf::SVector{3,Float64}, ef::Float64,

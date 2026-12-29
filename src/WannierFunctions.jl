@@ -5,7 +5,7 @@ A modern Julia reimplementation of the Wannier90 core (`wannier90.x`): construct
 maximally-localised Wannier functions and Wannier interpolation, with drop-in compatibility for
 the standard `.win` / `.amn` / `.mmn` / `.eig` file formats.
 
-This is an independent, from-scratch reimplementation; it is not affiliated with the official
+This is a separate project; it is not affiliated with the official
 Wannier90 project.
 """
 module WannierFunctions

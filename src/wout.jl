@@ -1,25 +1,19 @@
-# Human-readable `.wout` log writer. Reproduces the reference Wannier90 layout for the sections
-# that carry the physics (nearest-neighbour shells + b-vector weights, initial/final Wannier
-# centres and spreads, and the Ω_I/Ω_D/Ω_OD/Ω_Total decomposition) in the same fixed-decimal
-# `F`-format the reference uses, so the numbers are directly comparable to a reference `.wout`.
+# Human-readable `.wout` log: cell and k-mesh, b-vectors and weights, the disentanglement history,
+# and the final Wannier centres, spreads and Ω_I/Ω_D/Ω_OD decomposition. The final-state block has
+# the labels and number formats of a `wannier90.x` log, so that scripts which read it keep working.
 
 using Printf
 
-"Write the b-vector shell / weight report block."
+"Table of the finite-difference b-vectors of the first k-point and their weights."
 function _wout_shells(io, model::Model)
     bv = model.bvectors
-    println(io, " *---------------------------------- K-MESH ----------------------------------*")
-    @printf(io, " | Number of Nearest Neighbour shells used : %3d                              |\n",
-            length(bv.shells))
-    println(io, " +----------------------------------------------------------------------------+")
-    println(io, " |                  b_k Vectors (Ang^-1) and Weights (Ang^2)                  |")
-    println(io, " |            No.         b_k(x)      b_k(y)      b_k(z)        w_b            |")
-    println(io, " |            ---        --------------------------------     --------        |")
+    println(io, " Finite-difference neighbours b of each k-point (sum_b w_b b_i b_j = delta_ij)")
+    @printf(io, "   %d vectors in %d shells\n", bv.nntot, length(bv.shells))
+    @printf(io, "   %5s %12s %12s %12s %14s\n", "b", "b_x (1/Ang)", "b_y (1/Ang)", "b_z (1/Ang)",
+            "w_b (Ang^2)")
     for b in 1:bv.nntot
-        @printf(io, " | %13d  %11.6f %11.6f %11.6f %13.6f     |\n",
-                b, bv.bvec[1, b, 1], bv.bvec[2, b, 1], bv.bvec[3, b, 1], bv.wb[b, 1])
+        @printf(io, "   %5d %12.6f %12.6f %12.6f %14.6f\n", b, bv.bvec[:, b, 1]..., bv.wb[b, 1])
     end
-    println(io, " +----------------------------------------------------------------------------+")
     println(io)
 end
 
@@ -39,7 +33,7 @@ function _wout_centres(io, sr::SpreadResult)
 end
 
 """
-    write_wout(path, model, win, result; dis=nothing, omega_trace=nothing)
+    write_wout(path, model, win, result; dis=nothing)
 
 Write the `.wout` log. `result::WannierResult` supplies the final spread; `dis::DisentangleResult`
 (optional) adds the disentanglement Ω_I convergence table.
@@ -48,9 +42,9 @@ function write_wout(path::AbstractString, model::Model, win::WinInput, result::W
                     dis=nothing)
     open(path, "w") do io
         println(io, " +---------------------------------------------------------------------------+")
-        println(io, " |                       WannierFunctions.jl  (Julia)                         |")
-        println(io, " |     A modern from-scratch reimplementation of the Wannier90 core.          |")
-        println(io, " |     Independent project; not affiliated with wannier-developers.           |")
+        println(io, " |                            WannierFunctions.jl                            |")
+        println(io, " |               Maximally localised Wannier functions in Julia              |")
+        println(io, " |        Independent project; not affiliated with wannier-developers.       |")
         println(io, " +---------------------------------------------------------------------------+")
         println(io)
         @printf(io, "  Number of Wannier Functions               :  %6d\n", model.num_wann)
@@ -70,12 +64,10 @@ function write_wout(path::AbstractString, model::Model, win::WinInput, result::W
         _wout_shells(io, model)
 
         if result.disentangled && dis !== nothing
-            println(io, " *------------------------- DISENTANGLE -------------------------*")
-            println(io, " +---------------------------------------------------------------+<-- DIS")
-            println(io, " |  Iter     Omega_I(i-1)      Omega_I(i)      Delta (frac.)      |<-- DIS")
-            println(io, " +---------------------------------------------------------------+<-- DIS")
-            for (it, wi1, wi, d) in dis.omega_I_trace
-                @printf(io, " %8d   %14.8f  %14.8f   %13.3E    <-- DIS\n", it, wi1, wi, d)
+            println(io, " Disentanglement: Omega_I (Ang^2) with the subspaces of the previous and of this iteration")
+            @printf(io, "   %6s %16s %16s %14s\n", "iter", "previous", "this", "rel. change")
+            for (iter, before, after, change) in dis.omega_I_trace
+                @printf(io, "   %6d %16.8f %16.8f %14.3E  <-- DIS\n", iter, before, after, change)
             end
             println(io)
             @printf(io, "  Final Omega_I (disentanglement) = %15.9f Ang^2\n", dis.omega_I)

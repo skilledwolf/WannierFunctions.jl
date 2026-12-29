@@ -26,12 +26,44 @@ const SUPPORTED_KEYWORDS = Set{String}([
     "tran_energy_step", "tran_write_ht", "dist_cutoff", "dist_cutoff_mode", "hr_cutoff",
     "wannier_plot", "wannier_plot_list", "wannier_plot_supercell", "wannier_plot_format",
     "berry", "berry_task", "berry_kmesh", "fermi_energy",
+    # read by postw90 and the special localisation and disentanglement modes
+    "adpt_smr", "adpt_smr_fac", "adpt_smr_max", "smr_fixed_en_width", "smr_max_arg", "smr_type",
+    "num_elec_per_state", "spin_axis_polar", "spin_axis_azimuth", "spin_kmesh", "dos_smr_type",
+    "kubo_smr_type", "berry_curv_adpt_kmesh", "berry_curv_adpt_kmesh_thresh", "berry_curv_unit",
+    "boltz_calc_also_dos", "boltz_dos_adpt_smr", "boltz_dos_adpt_smr_fac",
+    "boltz_dos_energy_max", "boltz_dos_energy_min", "boltz_dos_energy_step",
+    "boltz_dos_adpt_smr_max", "boltz_dos_smr_fixed_en_width", "boltz_dos_smr_type",
+    "boltz_kmesh", "boltz_mu_max", "boltz_mu_min",
+    "boltz_mu_step", "boltz_relax_time", "boltz_tdf_energy_step",
+    "boltz_tdf_smr_fixed_en_width", "boltz_temp_max", "boltz_temp_min", "boltz_temp_step",
+    "boltzwann", "dis_froz_proj", "dis_proj_max", "dis_proj_min", "dis_spheres_first_wann",
+    "dis_spheres_num", "dos", "dos_adpt_smr", "dos_adpt_smr_fac", "dos_adpt_smr_max",
+    "dos_energy_max", "dos_energy_min", "dos_energy_step", "dos_kmesh", "dos_project",
+    "dos_smr_fixed_en_width", "fermi_energy_max", "fermi_energy_min", "fermi_energy_step",
+    "geninterp", "geninterp_alsofirstder", "gyrotropic", "gyrotropic_band_list",
+    "gyrotropic_box_b1", "gyrotropic_box_b2", "gyrotropic_box_b3", "gyrotropic_box_center",
+    "gyrotropic_degen_thresh", "gyrotropic_eigval_max", "gyrotropic_freq_min",
+    "gyrotropic_freq_max", "gyrotropic_freq_step", "gyrotropic_kmesh",
+    "gyrotropic_smr_fixed_en_width", "gyrotropic_smr_max_arg", "gyrotropic_task",
+    "kdotp_bands", "kdotp_kpoint", "kdotp_num_bands", "kmesh", "kpath",
+    "kpath_bands_colour", "kpath_num_points", "kpath_task", "kslice", "kslice_2dkmesh",
+    "kslice_b1", "kslice_b2", "kslice_corner", "kslice_task", "kubo_adpt_smr",
+    "kubo_adpt_smr_fac", "kubo_adpt_smr_max", "kubo_eigval_max", "kubo_freq_min",
+    "kubo_freq_max", "kubo_freq_step", "kubo_smr_fixed_en_width", "precond", "sc_eta",
+    "sc_phase_conv", "sc_use_eta_corr",
+    "sc_w_thr", "select_projections", "shc_alpha", "shc_bandshift",
+    "shc_bandshift_energyshift", "shc_bandshift_firstband", "shc_beta", "shc_freq_scan",
+    "shc_gamma", "shc_method", "slwf_constrain", "slwf_lambda", "slwf_num", "spin_decomp",
+    "spin_moment", "tetrahedron_method", "transl_inv_full",
 ])
 const IGNORED_KEYWORDS = Set{String}([
-    "wvfn_formatted", "num_print_cycles", "iprint", "timing_level",
+    "wvfn_formatted", "num_print_cycles",
+    "uhu_formatted", "spn_formatted",       # the .uHu format is detected, .spn is read as text
+    "iprint", "timing_level", "optimisation", "num_dump_cycles",
 ])
 const SUPPORTED_BLOCKS = Set{String}([
     "unit_cell_cart", "kpoints", "kpoint_path", "atoms_frac", "atoms_cart", "projections",
+    "dis_spheres", "slwf_centres",
 ])
 
 "Levenshtein edit distance (for did-you-mean suggestions)."
@@ -68,8 +100,8 @@ function _validate_win(raw::Dict{String,String}, blocks::Dict{String,Vector{Stri
         # range-vector keywords (kdotp_bands, gyrotropic_band_list, …) are catalogued as
         # blocks but may equally appear inline
         if key in W90_KNOWN_KEYWORDS || key in W90_KNOWN_BLOCKS
-            @warn "$path: keyword `$key` is recognised (a wannier90 keyword) but not supported " *
-                  "by WannierFunctions.jl — ignoring it" _id = Symbol(:unsup_, key) maxlog = 1
+            @warn "$path: keyword `$key` is a valid wannier90 or postw90 keyword, but " *
+                  "WannierFunctions.jl does not use it" _id = Symbol(:unsup_, key) maxlog = 1
         else
             sugg = _closest(key, union(W90_KNOWN_KEYWORDS, SUPPORTED_KEYWORDS))
             msg = "$path: unknown keyword `$key`" * (isempty(sugg) ? "" : " — did you mean `$sugg`?")

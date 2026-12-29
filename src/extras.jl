@@ -1,6 +1,5 @@
 # Small wannier90.x output writers: Gaussian .cube Wannier-function plots, the `_r.dat`
 # position matrix elements (write_rmn), and the XCrySDen .bxsf Fermi-surface grid.
-# Exact conventions in docs/reference-notes/w90x-outputs.md.
 
 using Printf
 using StaticArrays
@@ -56,29 +55,19 @@ end
     write_rmn(seedname, model, Mrot) -> path
 
 Write `seedname_r.dat`: the position matrix elements ⟨0n|r|Rm⟩ (Å) on the Wigner–Seitz R-set,
-from the final-gauge overlaps `Mrot` — linear WYSV06 form off the diagonal, −Σ w_b b Im ln M̃_nn
-on the diagonal (all R). Reference record layout `(5I5,6F12.6)`, n varying fastest.
+from the final-gauge overlaps `Mrot`: the same operator as [`position_operator`](@ref), `n` being
+the row (bra) index. Rows hold R, n, m and three complex numbers (`5I5,6F12.6`), n varying fastest.
 """
 function write_rmn(seedname::AbstractString, model::Model, Mrot::Array{ComplexF64,4})
     kgrid, bv = model.kgrid, model.bvectors
     nw = model.num_wann
     nk = nkpt(kgrid)
     irvec, _ = wigner_seitz(model.lattice, kgrid.mp_grid)
-    Aq = zeros(ComplexF64, nw, nw, nk, 3)
-    for k in 1:nk, b in 1:bv.nntot
-        w = bv.wb[b, k]
-        for α in 1:3
-            f = w * bv.bvec[α, b, k]
-            for m in 1:nw, n in 1:nw
-                if n == m
-                    Aq[n, n, k, α] -= f * imag(log(Mrot[n, n, b, k]))
-                else
-                    Aq[n, m, k, α] += im * f * Mrot[n, m, b, k]
-                end
-            end
-        end
+    Ak = zeros(ComplexF64, nw, nw, nk, 3)
+    for k in 1:nk
+        _berry_connection!(view(Ak, :, :, k, :), Mrot, bv, k)
     end
-    pos = [fourier_q_to_R((@view Aq[:, :, :, α]), kgrid, irvec) for α in 1:3]
+    pos = fourier_to_R(Ak, kgrid, irvec)
     _set_now!()
     cdate, ctime = _w90_datetime()
     open(seedname * "_r.dat", "w") do io
@@ -88,7 +77,7 @@ function write_rmn(seedname::AbstractString, model::Model, Mrot::Array{ComplexF6
         for ir in 1:length(irvec), m in 1:nw, n in 1:nw
             @printf(io, "%5d%5d%5d%5d%5d", irvec[ir][1], irvec[ir][2], irvec[ir][3], n, m)
             for α in 1:3
-                @printf(io, "%12.6f%12.6f", real(pos[α][n, m, ir]), imag(pos[α][n, m, ir]))
+                @printf(io, "%12.6f%12.6f", real(pos[n, m, ir, α]), imag(pos[n, m, ir, α]))
             end
             println(io)
         end
@@ -111,34 +100,34 @@ end
 """
     write_hr_diag(io, Hr, irvec, ndegen)
 
-Write the postw90 `write_hr_diag` on-site Hamiltonian table (`⟨0n|H|0n⟩` in eV) to `io`
-(default `stdout`), matching the reference stdout format.
+Print the on-site energies `⟨0n|H|0n⟩` (eV) as a table to `io` (default `stdout`) and return them.
 """
 function write_hr_diag(io::IO, Hr::Array{ComplexF64,3}, irvec::Vector{NTuple{3,Int}},
                        ndegen::Vector{Int})
     d = hr_diagonal(Hr, irvec, ndegen)
-    println(io)
-    println(io, " On-site Hamiltonian matrix elements")
-    println(io, "     n        <0n|H|0n> (eV)")
-    println(io, "   -------------------------")
-    for (i, v) in enumerate(d)
-        @printf(io, "   %3d     %12.6f\n", i, v)
+    println(io, " On-site energies <0n|H|0n> of the Wannier functions")
+    println(io, "      n        E (eV)")
+    for (n, e) in enumerate(d)
+        @printf(io, "%7d%14.6f\n", n, e)
     end
-    println(io)
     return d
 end
 write_hr_diag(Hr, irvec, ndegen) = write_hr_diag(stdout, Hr, irvec, ndegen)
 
-"Translate a Cartesian vector into the home unit cell [0,1)³ (reference utility_translate_home)."
+"""
+    translate_home(vec, lattice) -> SVector{3,Float64}
+
+Shift a Cartesian vector (Å) by lattice vectors into the home cell, i.e. to fractional
+coordinates in [0, 1). Values within 1e-12 of 1 count as 0.
+"""
 function translate_home(vec::AbstractVector, lattice::Lattice)
-    f = lattice.B * SVector{3,Float64}(vec...) ./ TWOPI      # Cartesian → fractional
-    fr = MVector{3,Float64}(f...)
-    for i in 1:3
-        fr[i] < 0.0 && (fr[i] += ceil(abs(fr[i])))
-        fr[i] > 1.0 && (fr[i] -= trunc(fr[i]))
-    end
-    return lattice.A * SVector(fr)
+    f = _fractional(lattice, vec)
+    f = f .- floor.(f)
+    return lattice.A * map(x -> x > 1 - 1e-12 ? 0.0 : x, f)
 end
+
+"Fractional coordinates of a Cartesian vector (Å)."
+_fractional(lattice::Lattice, x::AbstractVector) = lattice.B' * SVector{3,Float64}(x) / TWOPI
 
 """
     write_xyz(path, centres, atoms_cart; translate_home_cell=false, lattice=nothing) -> path
@@ -157,7 +146,7 @@ function write_xyz(path::AbstractString, centres::AbstractMatrix,
     cdate, ctime = _w90_datetime()
     open(path, "w") do io
         @printf(io, "%6d\n", nw + length(atoms_cart))
-        println(io, " Wannier centres, written by WannierFunctions.jl on", cdate, " at ", ctime)
+        println(io, " Wannier centres, written by WannierFunctions.jl on ", cdate, " at ", ctime)
         for i in 1:nw
             @printf(io, "X      %14.8f   %14.8f   %14.8f\n", wc[1, i], wc[2, i], wc[3, i])
         end
@@ -172,7 +161,7 @@ end
     write_bxsf(seedname, lattice, Hr, irvec, ndegen; fermi_energy=0.0, num_points=50) -> path
 
 Write `seedname.bxsf` (XCrySDen Fermi-surface grid): all interpolated bands on the inclusive
-(num_points+1)³ fractional grid (x outer, z fastest), reference layout.
+(num_points+1)³ fractional grid (x outer, z fastest).
 """
 function write_bxsf(seedname::AbstractString, lattice::Lattice, Hr::Array{ComplexF64,3},
                     irvec::Vector{NTuple{3,Int}}, ndegen::Vector{Int};
@@ -198,19 +187,13 @@ function write_bxsf(seedname::AbstractString, lattice::Lattice, Hr::Array{Comple
         length(kpts))
     B = lattice.B
     open(seedname * ".bxsf", "w") do io
-        println(io, "  BEGIN_INFO")
-        println(io, "       #")
-        println(io, "       # this is a Band-XCRYSDEN-Structure-File")
-        println(io, "       # for Fermi Surface Visualisation")
-        println(io, "       #")
-        println(io, "       # Generated by the Wannier90 code http://www.wannier.org")
-        println(io, "       # On ", cdate, "  at ", ctime)
-        println(io, "       #")
-        @printf(io, "       Fermi Energy:   %.15f     \n", fermi_energy)
-        println(io, "  END_INFO")
-        println(io)
-        println(io, "  BEGIN_BLOCK_BANDGRID_3D")
-        println(io, " from_wannier_code")
+        println(io, " BEGIN_INFO")
+        println(io, "   # Interpolated bands (eV) for a Fermi-surface plot, by WannierFunctions.jl")
+        println(io, "   # ", cdate, " ", ctime)
+        @printf(io, "   Fermi Energy: %.8f\n", fermi_energy)
+        println(io, " END_INFO")
+        println(io, " BEGIN_BLOCK_BANDGRID_3D")
+        println(io, "  wannier_bands")
         println(io, "  BEGIN_BANDGRID_3D_fermi")
         @printf(io, "%12d\n", nw)
         @printf(io, "%12d%12d%12d\n", np + 1, np + 1, np + 1)
@@ -292,89 +275,100 @@ end
 
 """
     write_cube(seedname, index, lattice, ng, w, los, centre, atoms_cart;
-               radius=3.5, scale=1.0, mode=:crystal, supercell=(2,2,2)) -> path
+               radius=3.5, scale=1.0, mode=:crystal, supercell=(2,2,2),
+               mp_grid=nothing) -> path
 
 Write `seedname_<index>.cube` for one Wannier function: `w` is its complex supercell grid
 (from [`wannier_function_grid`](@ref), offsets `los`, UNK grid `ng`), `centre` its Cartesian
-centre (Å), `atoms_cart` a vector of `(symbol, position)` pairs (Å). Crystal mode keeps every
-periodic atom image within `scale·radius` of the WF centre; the data box spans `radius` around
-the centre along each lattice direction (reference geometry, everything written in bohr).
+centre (Å), `atoms_cart` a vector of `(symbol, position)` pairs (Å). The file, in bohr, holds the
+real part on the smallest grid-aligned parallelepiped that contains the sphere of `radius` (Å)
+around the centre. With `mode = :crystal` it lists every periodic atom image within
+`scale·radius` of the centre, otherwise the atoms as given.
+
+The box must fit into the grid of `w`. If it does not, pass `mp_grid`, the (Γ-containing) k-mesh
+of the calculation: along axes where `supercell` is a multiple of it, `w` is periodic and is
+continued exactly. Otherwise an error asks for a larger supercell or a smaller radius.
 """
 function write_cube(seedname::AbstractString, index::Int, lattice::Lattice,
                     ng::NTuple{3,Int}, w::AbstractArray{ComplexF64,3},
                     los::NTuple{3,Int}, centre::AbstractVector,
                     atoms_cart::Vector{<:Tuple{<:AbstractString,<:AbstractVector}};
                     radius::Float64=3.5, scale::Float64=1.0, mode::Symbol=:crystal,
-                    supercell::NTuple{3,Int}=(2, 2, 2))
-    A, B = lattice.A, lattice.B
-    moda = SVector(norm(A[:, 1]), norm(A[:, 2]), norm(A[:, 3]))
-    modb = SVector(norm(B[:, 1]), norm(B[:, 2]), norm(B[:, 3]))
-    dgrid = SVector(moda[1] / ng[1], moda[2] / ng[2], moda[3] / ng[3])
-
-    proj = SVector((dot(centre, B[:, i]) * moda[i] / TWOPI for i in 1:3)...)
-    rstart = SVector((proj[i] - TWOPI * radius / (moda[i] * modb[i]) for i in 1:3)...)
-    rend = SVector((proj[i] + TWOPI * radius / (moda[i] * modb[i]) for i in 1:3)...)
-    ilength = SVector{3,Int}((ceil(Int, (rend[i] - rstart[i]) / dgrid[i]) for i in 1:3)...)
-    istart = SVector{3,Int}((floor(Int, rstart[i] / dgrid[i]) + 1 for i in 1:3)...)
-    orig = A * SVector(((istart[i] - 1) / ng[i] for i in 1:3)...)
-
-    his = (los[1] + size(w, 1) - 1, los[2] + size(w, 2) - 1, los[3] + size(w, 3) - 1)
-    # fold-up-from-below (reference behaviour; above the supercell is an error)
-    function q(nn::Int, d::Int)
-        qq = nn + istart[d] - 1
-        if qq < los[d]
-            qq += (div(abs(qq) - 1, ng[d])) * ng[d]
-        end
-        (qq < los[d] || qq > his[d]) &&
-            error("write_cube: box outside the plot supercell — increase wannier_plot_supercell or decrease radius")
-        return qq - los[d] + 1
+                    supercell::NTuple{3,Int}=(2, 2, 2),
+                    mp_grid::Union{Nothing,NTuple{3,Int}}=nothing)
+    size(w) == supercell .* ng ||
+        error("write_cube: w has size $(size(w)), expected supercell × ng = $(supercell .* ng)")
+    A = lattice.A
+    box = _cube_box(lattice, ng, centre, radius)         # grid indices, 1 = origin
+    first_index = SVector(first.(box))
+    orig = A * ((first_index .- 1) ./ SVector(ng))
+    ix, iy, iz = ntuple(3) do d
+        periodic = mp_grid !== nothing && supercell[d] % mp_grid[d] == 0
+        _supercell_indices(box[d], los[d], size(w, d), periodic, d)
     end
-
-    kept = Tuple{Int,SVector{3,Float64}}[]
-    if mode == :crystal
-        for (sym, pc) in atoms_cart
-            Z = _atomic_number(sym)
-            for nx in -(supercell[1] ÷ 2):((supercell[1] + 1) ÷ 2),
-                ny in -(supercell[2] ÷ 2):((supercell[2] + 1) ÷ 2),
-                nz in -(supercell[3] ÷ 2):((supercell[3] + 1) ÷ 2)
-
-                pos = SVector{3,Float64}(pc...) + nx * A[:, 1] + ny * A[:, 2] + nz * A[:, 3]
-                norm(pos - centre) <= scale * radius && push!(kept, (Z, pos))
-            end
-        end
-    else
-        for (sym, pc) in atoms_cart
-            push!(kept, (_atomic_number(sym), SVector{3,Float64}(pc...)))
-        end
-    end
+    kept = mode === :crystal ? _atom_images(lattice, atoms_cart, centre, scale * radius) :
+           [(_atomic_number(sym), SVector{3,Float64}(p)) for (sym, p) in atoms_cart]
 
     _set_now!()
     cdate, ctime = _w90_datetime()
     path = @sprintf("%s_%05d.cube", seedname, index)
     open(path, "w") do io
-        println(io, "      Generated by Wannier90 code http://www.wannier.org")
-        println(io, "      On ", cdate, " at ", ctime, " ")
+        println(io, " Wannier function ", index, " (real part), written by WannierFunctions.jl")
+        println(io, " lengths in bohr; ", cdate, " ", ctime)
         @printf(io, "%4d%13.5f%13.5f%13.5f\n", length(kept), orig[1] / BOHR, orig[2] / BOHR,
                 orig[3] / BOHR)
         for i in 1:3
-            @printf(io, "%4d%13.5f%13.5f%13.5f\n", ilength[i],
+            @printf(io, "%4d%13.5f%13.5f%13.5f\n", length(box[i]),
                     A[1, i] / (ng[i] * BOHR), A[2, i] / (ng[i] * BOHR), A[3, i] / (ng[i] * BOHR))
         end
         for (Z, pos) in kept
             @printf(io, "%4d%13.5f%13.5f%13.5f%13.5f\n", Z, 1.0,
                     pos[1] / BOHR, pos[2] / BOHR, pos[3] / BOHR)
         end
-        for nx in 1:ilength[1], ny in 1:ilength[2]
-            iz = 1
-            while iz <= ilength[3]
-                hi = min(iz + 5, ilength[3])
-                for nz in iz:hi
-                    print(io, fortran_e(real(w[q(nx, 1), q(ny, 2), q(nz, 3)]), 13, 5))
-                end
-                println(io)
-                iz = hi + 1
+        for x in ix, y in iy, line in Iterators.partition(iz, 6)
+            for z in line
+                print(io, fortran_e(real(w[x, y, z]), 13, 5))
             end
+            println(io)
         end
     end
     return path
+end
+
+# Half-width in fractional coordinates of the parallelepiped that encloses a sphere: along aᵢ the
+# lattice planes are 2π/|bᵢ| apart.
+_sphere_halfwidth(lattice::Lattice, radius::Float64) =
+    SVector(ntuple(d -> radius * norm(lattice.B[:, d]) / TWOPI, 3))
+
+# Grid-index ranges (index 1 = origin, `ng` points per cell) around the sphere, rounded outward.
+function _cube_box(lattice::Lattice, ng::NTuple{3,Int}, centre::AbstractVector, radius::Float64)
+    c, h = _fractional(lattice, centre), _sphere_halfwidth(lattice, radius)
+    return ntuple(d -> floor(Int, (c[d] - h[d]) * ng[d])+1:ceil(Int, (c[d] + h[d]) * ng[d])+1, 3)
+end
+
+# Array positions of the box indices along axis `d` of a supercell grid that starts at `lo`.
+function _supercell_indices(box::UnitRange{Int}, lo::Int, n::Int, periodic::Bool, d::Int)
+    positions = box .- lo .+ 1
+    periodic && return mod1.(positions, n)
+    first(positions) >= 1 && last(positions) <= n ||
+        error("write_cube: the plotting box leaves the supercell along lattice vector $d; " *
+              "enlarge wannier_plot_supercell or reduce the radius (wannier_plot_radius)")
+    return collect(positions)
+end
+
+# All periodic images (atomic number, position) of the atoms within `cutoff` of `centre`.
+function _atom_images(lattice::Lattice, atoms_cart, centre::AbstractVector, cutoff::Float64)
+    c = SVector{3,Float64}(centre)
+    h = _sphere_halfwidth(lattice, cutoff)
+    images = Tuple{Int,SVector{3,Float64}}[]
+    for (sym, p) in atoms_cart
+        x = SVector{3,Float64}(p)
+        f = _fractional(lattice, c - x)
+        cells = ntuple(d -> ceil(Int, f[d] - h[d]):floor(Int, f[d] + h[d]), 3)
+        for R in Iterators.product(cells...)
+            image = x + lattice.A * SVector(R)
+            norm(image - c) <= cutoff && push!(images, (_atomic_number(sym), image))
+        end
+    end
+    return images
 end

@@ -62,7 +62,7 @@ end
 # =========================================================================
 # (10) FROZEN-LOCKING ORTHO-FIX + exclude_bands
 # =========================================================================
-@testset "dis_proj_froz ortho-fix" begin
+@testset "frozen bands in a near-degenerate trial subspace" begin
     # Synthetic near-degenerate case: 4 window states, bands 1–2 frozen, 3 WFs. The third trial
     # column leaks only ε into the non-frozen space, so the required third QPQ eigenvalue is
     # ε² < eps8 and its eigenvector is degenerate with the frozen null space — the case the
@@ -77,7 +77,7 @@ end
     A[2, 2] = 1                       # trial 2 = frozen band 2
     A[1, 3] = 1; A[3, 3] = ε          # trial 3 ≈ frozen band 1 + tiny non-frozen leak
     Uopt = [WannierFunctions.svd_orthonormalize(A)]
-    WannierFunctions.dis_proj_froz!(Uopt, wd, nwann)
+    WannierFunctions.lock_frozen_bands!(Uopt, wd, nwann)
     U = Uopt[1]
     @test maximum(abs.(U' * U - I(nwann))) < 1e-10            # orthonormal columns
     @test U[1, 1] == 1 && U[2, 2] == 1                        # frozen unit vectors
@@ -165,6 +165,40 @@ end
     @test [p.l for p in projs[1:2:end]] == [0, 1, 1, 1, 2, 2, 2, 2, 2]
 end
 
+@testset "Projection syntax" begin
+    winpath = joinpath(mktempdir(), "p.win")
+    projections(lines) = begin
+        write(winpath, """
+        num_wann = 1
+        mp_grid : 1 1 1
+        begin unit_cell_cart
+        2.0 0 0
+        0 2.0 0
+        0 0 2.0
+        end unit_cell_cart
+        begin projections
+        $lines
+        end projections
+        begin kpoints
+        0 0 0
+        end kpoints
+        """)
+        parse_projections(read_win(winpath))
+    end
+    states(lines) = [(p.l, p.mr) for p in projections(lines)]
+    @test states("f=0,0,0: l=2,mr=1,4; l=0") == states("f=0,0,0: dz2,dx2-y2; s") ==
+          [(0, 1), (2, 1), (2, 4)]
+    @test states("f=0,0,0:l=-3") == states("f=0,0,0:sp3") == [(-3, m) for m in 1:4]
+    @test states("f=0,0,0:l=-3,mr=1,3") == states("f=0,0,0:sp3-1,sp3-3")
+    @test states("f=0,0,0:l=3") == states("f=0,0,0:f")
+    @test_throws ErrorException states("f=0,0,0:l=1,mr=4")
+    # the unit line applies to Cartesian sites only
+    a = WannierFunctions.BOHR
+    @test projections("bohr\nc=1,0,0:s\nf=0.5,0,0:s")[1].site ≈ [a / 2, 0, 0]
+    @test projections("bohr\nc=1,0,0:s\nf=0.5,0,0:s")[2].site ≈ [0.5, 0, 0]
+    @test projections("ang\nc=1,0,0:s")[1].site ≈ [0.5, 0, 0]
+end
+
 @testset "Wannier-function plotting (xsf)" begin
     gd = joinpath(REFROOT, "testw90_example01")
     if isfile(joinpath(gd, "UNK00001.1")) && GAAS_MODEL !== nothing
@@ -184,6 +218,18 @@ end
         # phase fixing: the max-|w| point is real positive
         v = w[:, :, :, 1][argmax(abs2.(w[:, :, :, 1]))]
         @test abs(imag(v)) < 1e-10 && real(v) > 0
+        # On the Born-von Karman cell (2×2×2) different k are orthogonal, so the overlaps of the
+        # Wannier functions are the k average of those of the UNK functions in the final gauge.
+        # The files are normalised to about 1e-5 only.
+        wall, _, _ = WannierFunctions.wannier_function_grid(GAAS_MODEL, win, res; dir = gd)
+        W = reshape(wall, :, 4)
+        overlap = sum(1:8) do k
+            _, _, u = read_unk(joinpath(gd, "UNK0000$k.1"))
+            uw = u * res.U[:, :, k]
+            uw' * uw / 8
+        end
+        @test abs.(W' * W) ./ prod(ng) ≈ abs.(overlap) ./ prod(ng) atol = 1e-12
+        @test W' * W / prod(ng) ≈ I atol = 1e-4
     else
         @test_skip false
     end

@@ -1,9 +1,8 @@
-# Gyrotropic responses (postw90's gyrotropic module; Tsirkin–Aguado-Puente–Souza,
-# PRB 97, 035158 (2018) [TAS17]): Berry-curvature dipole D and its frequency-dependent
-# generalisation tildeD(ω), the C tensor, the kinetic magnetoelectric K tensor (orbital and
-# spin parts), natural optical activity γ_abc (orbital and spin), and the Fermi-level DOS —
-# all as Fermi-surface integrals over a (possibly reduced) k-box. Exact conventions in
-# docs/reference-notes/gyrotropic-module.md.
+# Gyrotropic responses (Tsirkin–Aguado-Puente–Souza, PRB 97, 035158 (2018) [TAS17]):
+# Berry-curvature dipole D and its frequency-dependent generalisation tildeD(ω), the C tensor,
+# the kinetic magnetoelectric K tensor (orbital and spin parts), natural optical activity
+# γ_abc (orbital and spin), and the Fermi-level DOS — all as integrals over a (possibly
+# reduced) k-box.
 
 using LinearAlgebra
 using StaticArrays
@@ -37,6 +36,7 @@ function gyrotropic(m::Union{BerryModel,MorbModel};
     all(t -> t in (:D0, :Dw, :C, :K, :NOA, :dos), tasks) ||
         error("gyrotropic: tasks must be a subset of (:D0, :Dw, :C, :K, :NOA, :dos)")
     :K in tasks && !(m isa MorbModel) && error("gyrotropic: the K tensor needs a MorbModel (.uHu)")
+    any(t -> t in (:D0, :Dw, :K, :NOA), tasks) && _require_connection(bm, "gyrotropic")
     nw = num_wann(bm)
     bl = band_list === nothing ? collect(1:nw) : band_list
     bx = SMatrix{3,3,Float64}(box)
@@ -95,128 +95,183 @@ function _gyro_kpoint!(out, m, bm::BerryModel, kf::SVector{3,Float64}, kweight::
                        w::BerryKWork=BerryKWork(num_wann(bm)),
                        occ::Vector{Float64}=zeros(num_wann(bm)))
     D, Dw, C, Korb, Kspn, dos, NOAorb, NOAspn = out
-    # With :K the kdata is (re)built inside _imfgh_setup on the same workspace — the
+    # With :K the kdata is (re)built inside _morb_terms_setup on the same workspace — the
     # aliased kd fields are identical either way.
-    setup = :K in tasks ? _imfgh_setup(m, kf, w) : nothing
+    setup = :K in tasks ? _morb_terms_setup(m, kf, w) : nothing
     kd = setup === nothing ? _berry_kdata!(w, bm, kf) : setup[1]
     E, U = kd.E, kd.U
     nw = length(E)
     dE = [real(kd.dHh[c][n, n]) for c in 1:3, n in 1:nw]
 
-    AA = nothing
+    A_h = nothing
     if :Dw in tasks || :NOA in tasks
         Dh = [zeros(ComplexF64, nw, nw) for _ in 1:3]
         for c in 1:3, mm in 1:nw, n in 1:nw
-            (n != mm && abs(E[mm] - E[n]) > 1e-7) &&
+            (n != mm && abs(E[mm] - E[n]) > DEGENERATE_GAP) &&
                 (Dh[c][n, mm] = kd.dHh[c][n, mm] / (E[mm] - E[n]))
         end
-        AA = [U' * kd.A[c] * U .+ im .* Dh[c] for c in 1:3]
+        A_h = [U' * kd.A[c] * U .+ im .* Dh[c] for c in 1:3]
     end
     S3 = spin === nothing ? nothing : _spin_S3(spin, kf, U)
 
+    wantD, wantK = :D0 in tasks || :K in tasks, :K in tasks
+    rotated = false                      # Hamiltonian-gauge trace input, built on demand
     for n in bl
-        (n > 1 && E[n] - E[n-1] <= degen_thresh) && continue
-        (n < nw && E[n+1] - E[n] <= degen_thresh) && continue
-        fill!(occ, 0.0)
-        occ[n] = 1.0
-        curv = orb = nothing
-        if :K in tasks
-            f, g, h = _imfgh_occ(setup..., occ, w)
-            curv = f
-            orb = h .- g
-        elseif :D0 in tasks || :C in tasks || :dos in tasks
-            :D0 in tasks && (curv = _imf_occ!(w, kd, occ))
+        _gyro_on_surface(E, n, efs, η, max_arg, degen_thresh) || continue
+        v = SVector(dE[1, n], dE[2, n], dE[3, n])
+        curv = orb = zero(v)
+        if wantD
+            if !rotated
+                _hgauge_connection!(w, kd)
+                wantK && _hgauge_orbital!(w, kd, setup[3], setup[4])
+                rotated = true
+            end
+            fill!(occ, 0)
+            occ[n] = 1                   # band n alone: its own curvature and moment
+            if wantK
+                curv, G, Hh = _morb_terms_sum(w, kd, occ)
+                orb = Hh - G
+            else
+                curv = _curvature_sum(w, kd, occ)
+            end
         end
-        curvw = :Dw in tasks ? _gyro_curv_w(E, AA, n, bl, ωc) : nothing     # (nω, 3)
-
-        for (fi, ef) in enumerate(efs)
-            arg = (E[n] - ef) / η
-            abs(arg) > max_arg && continue
-            δ = _w0gauss(arg) / η * kweight
-            for i in 1:3
-                v = dE[i, n] * δ
-                for j in 1:3
-                    (:D0 in tasks || :K in tasks) && curv !== nothing &&
-                        (D[i, j, fi] += v * curv[j])
-                    :K in tasks && (Korb[i, j, fi] += v * orb[j])
-                    :K in tasks && S3 !== nothing && (Kspn[i, j, fi] += v * real(S3[j][n, n]))
-                    :C in tasks && (C[i, j, fi] += v * dE[j, n])
-                    if curvw !== nothing
-                        for iw in 1:size(curvw, 1)
-                            Dw[i, j, fi, iw] += v * curvw[iw, j]
-                        end
+        spn = (wantK && S3 !== nothing) ? SVector(ntuple(j -> real(S3[j][n, n]), 3)) : zero(v)
+        curvω = :Dw in tasks ? _gyro_curv_w(E, A_h, n, bl, ωc) : nothing
+        for (f, ef) in enumerate(efs)
+            x = (E[n] - ef) / η
+            abs(x) > max_arg && continue
+            s = kweight * _w0gauss(x) / η            # Gaussian δ(E_n − E_F)
+            :dos in tasks && (dos[f] += s)
+            for b in 1:3, a in 1:3
+                :C in tasks && (C[a, b, f] += s * v[a] * v[b])
+                wantD && (D[a, b, f] += s * v[a] * curv[b])
+                if wantK
+                    Korb[a, b, f] += s * v[a] * orb[b]
+                    Kspn[a, b, f] += s * v[a] * spn[b]
+                end
+                if curvω !== nothing
+                    for iω in eachindex(ωc)
+                        Dw[a, b, f, iω] += s * v[a] * curvω[iω, b]
                     end
                 end
             end
-            :dos in tasks && (dos[fi] += δ)
         end
     end
-
-    :NOA in tasks && _gyro_noa!(NOAorb, NOAspn, E, dE, AA, bl, efs, ωc, kweight,
-                                eigval_max, S3)
+    :NOA in tasks && _gyro_noa!(NOAorb, NOAspn, E, dE, A_h, bl, efs, ωc, kweight, eigval_max, S3)
     return out
 end
 
-"tildeΩ(ω) for band n: −Σ_{m≠n} 2 Im[A_α(n,m)A_β(m,n)]·Re[w_mn²/(w_mn²−ω²)] (TAS17 Eq. 12)."
-function _gyro_curv_w(E, AA, n::Int, bl::Vector{Int}, ωc::Vector{ComplexF64})
-    curvw = zeros(length(ωc), 3)
-    for m in bl
-        m == n && continue
-        wmn = E[m] - E[n]
-        for i in 1:3
-            t = -2.0 * imag(AA[ALPHA_A[i]][n, m] * AA[BETA_A[i]][m, n])
-            for (iw, w) in enumerate(ωc)
-                curvw[iw, i] += t * real(wmn^2 / (wmn^2 - w^2))
-            end
-        end
-    end
-    return curvw
+"""
+Does band `n` contribute to a Fermi-surface integral? Not if it is further than
+`max_arg·η` from every Fermi energy, nor if its gap to the next band below or above is
+within `degen_thresh` (its curvature and moment are then ill-defined).
+"""
+function _gyro_on_surface(E::Vector{Float64}, n::Int, efs::Vector{Float64}, η::Float64,
+                          max_arg::Float64, degen_thresh::Float64)
+    n > 1 && E[n] - E[n-1] <= degen_thresh && return false
+    n < length(E) && E[n+1] - E[n] <= degen_thresh && return false
+    return any(ef -> abs(E[n] - ef) <= max_arg * η, efs)
 end
 
-# Natural optical activity γ_abc (TAS17 Eq. C12): interband Fermi-sea/surface sum over
-# occupied n / unoccupied l pairs with Re-of-complex-frequency regularisation.
-function _gyro_noa!(NOAorb, NOAspn, E, dE, AA, bl::Vector{Int}, efs::Vector{Float64},
-                    ωc::Vector{ComplexF64}, kweight::Float64, eigval_max::Float64, S3)
-    nω = length(ωc)
-    for (fi, ef) in enumerate(efs)
-        occ = [n for n in bl if E[n] < ef]
-        unocc = [n for n in bl if ef <= E[n] < eigval_max]
-        (isempty(occ) || isempty(unocc)) && continue
-        for n in occ, l in unocc
-            wln = E[l] - E[n]
-            Borb = zeros(ComplexF64, 3, 3)
-            for a in 1:3, c in 1:3
-                s = -im * (dE[a, n] + dE[a, l]) * AA[c][n, l]
-                for mm in bl
-                    s += (E[n] - E[mm]) * AA[a][n, mm] * AA[c][mm, l] -
-                         (E[l] - E[mm]) * AA[c][n, mm] * AA[a][mm, l]
-                end
-                Borb[a, c] = s
-            end
-            Bspn = S3 === nothing ? nothing : zeros(ComplexF64, 3, 3)
-            if S3 !== nothing
-                for b in 1:3
-                    Bspn[BETA_A[b], ALPHA_A[b]] = -im * S3[b][n, l]
-                end
-            end
-            for (iw, w) in enumerate(ωc)
-                mW1 = 1.0 / (wln^2 - w^2)
-                mWm = real(mW1) * kweight
-                mWe = real(-mW1 * (2.0 * wln^2 * mW1 + 1.0)) * kweight
-                for ab in 1:3
-                    a, b = ALPHA_A[ab], BETA_A[ab]
-                    for c in 1:3
-                        NOAorb[ab, c, fi, iw] +=
-                            mWm * real(AA[b][l, n] * Borb[a, c] - AA[a][l, n] * Borb[b, c]) +
-                            mWe * (dE[c, n] + dE[c, l]) * imag(AA[a][n, l] * AA[b][l, n])
-                        Bspn !== nothing && (NOAspn[ab, c, fi, iw] +=
-                            mWm * real(AA[b][l, n] * Bspn[a, c] - AA[a][l, n] * Bspn[b, c]))
-                    end
-                end
+"""
+    _gyro_curv_w(E, r, n, bands, ωc) -> Matrix [iω, i]
+
+Finite-frequency Berry curvature of band `n`, which replaces the curvature in the tensor
+D̃(ω) of TAS17 Eq. 12. With g = E_m − E_n:
+Ω̃_i(ω) = −2 Σ_{m ∈ bands, m ≠ n} Im(r_a[n,m] r_b[m,n]) Re[g²/(g² − ω_c²)].
+"""
+function _gyro_curv_w(E::Vector{Float64}, r, n::Int, bands::Vector{Int},
+                      ωc::Vector{ComplexF64})
+    Ω = zeros(length(ωc), 3)
+    for m in bands
+        m == n && continue
+        g2 = (E[m] - E[n])^2
+        for i in 1:3
+            a, b = ALPHA_A[i], BETA_A[i]
+            pair = -2 * imag(r[a][n, m] * r[b][m, n])
+            for iω in eachindex(ωc)
+                Ω[iω, i] += pair * real(g2 / (g2 - ωc[iω]^2))
             end
         end
     end
-    return nothing
+    return Ω
+end
+
+"""
+Orbital part of the matrix B^{ac}_{nl} of the optical-activity formula (TAS17 Eq. C14),
+⟨u_n|∂_a H|∂_c u_l⟩ − ⟨∂_c u_n|∂_a H|u_l⟩, written as a sum over the selected bands with
+⟨u_n|∂_a H|u_p⟩ = δ_np v_a,n + i (E_n − E_p) r_a[n,p]:
+
+    B_ac = −i (v_a,n + v_a,l) r_c[n,l] + Σ_p [ (E_n − E_p) r_a[n,p] r_c[p,l] − (E_l − E_p) r_c[n,p] r_a[p,l] ]
+"""
+function _noa_B_orb(E::Vector{Float64}, dE::Matrix{Float64}, r, bands::Vector{Int},
+                    n::Int, l::Int)
+    return SMatrix{3,3,ComplexF64}(ntuple(9) do ac
+        a, c = (ac - 1) % 3 + 1, (ac - 1) ÷ 3 + 1
+        B = -im * (dE[a, n] + dE[a, l]) * r[c][n, l]
+        for p in bands
+            B += (E[n] - E[p]) * r[a][n, p] * r[c][p, l] - (E[l] - E[p]) * r[c][n, p] * r[a][p, l]
+        end
+        B
+    end)
+end
+
+"""
+Spin part of B^{ac}_{nl} (TAS17 Eq. C15) in units of ħ²/m_e: −i Σ_j ε_{ajc} σ_j[n,l]. It is
+the q_c-derivative of the spin-magnetisation current ∇×m_s, m_s ∝ σ, hence antisymmetric
+in (a,c): each spin direction fills two elements of opposite sign.
+"""
+function _noa_B_spin(S3, n::Int, l::Int)
+    σ = SVector(S3[1][n, l], S3[2][n, l], S3[3][n, l])
+    return -im * SMatrix{3,3,ComplexF64}(0, σ[3], -σ[2], -σ[3], 0, σ[1], σ[2], -σ[1], 0)
+end
+
+"`Re(r_b[l,n] B_ac − r_a[l,n] B_bc)` for the axial pairs i = (a,b), as a matrix [i, c]."
+function _noa_contract(r, B::SMatrix{3,3,ComplexF64}, n::Int, l::Int)
+    return SMatrix{3,3,Float64}(ntuple(9) do ic
+        i, c = (ic - 1) % 3 + 1, (ic - 1) ÷ 3 + 1
+        a, b = ALPHA_A[i], BETA_A[i]
+        real(r[b][l, n] * B[a, c] - r[a][l, n] * B[b, c])
+    end)
+end
+
+"""
+    _gyro_noa!(orb, spn, E, dE, r, bands, efs, ωc, kweight, eigval_max, S3)
+
+Natural optical activity γ_abc at one k (TAS17 Eq. C12), added to `orb`/`spn`
+[i, c, ifermi, iω] with i the axial pair (a,b). For an occupied band n and an empty band l
+(E_F ≤ E_l < `eigval_max`), with g = E_l − E_n and z = 1/(g² − ω_c²):
+
+    Re z · Re(r_b[l,n] B_ac − r_a[l,n] B_bc) − Re[z (2g²z + 1)] (v_c,n + v_c,l) Im(r_a[n,l] r_b[l,n])
+
+The second term has no spin counterpart. `S3` holds the Pauli matrices in the Hamiltonian
+gauge (or `nothing`: orbital part only).
+"""
+function _gyro_noa!(orb::Array{Float64,4}, spn::Array{Float64,4}, E::Vector{Float64},
+                    dE::Matrix{Float64}, r, bands::Vector{Int}, efs::Vector{Float64},
+                    ωc::Vector{ComplexF64}, kweight::Float64, eigval_max::Float64, S3)
+    for n in bands, l in bands
+        # the pair counts for the Fermi energies with E_n < E_F ≤ E_l
+        (E[n] < E[l] < eigval_max && any(ef -> E[n] < ef <= E[l], efs)) || continue
+        g2 = (E[l] - E[n])^2
+        Porb = _noa_contract(r, _noa_B_orb(E, dE, r, bands, n, l), n, l)
+        Pspn = S3 === nothing ? nothing : _noa_contract(r, _noa_B_spin(S3, n, l), n, l)
+        # (v_c,n + v_c,l) Im(r_a[n,l] r_b[l,n]) as [i, c]
+        Q = SMatrix{3,3,Float64}(ntuple(9) do ic
+            i, c = (ic - 1) % 3 + 1, (ic - 1) ÷ 3 + 1
+            (dE[c, n] + dE[c, l]) * imag(r[ALPHA_A[i]][n, l] * r[BETA_A[i]][l, n])
+        end)
+        for iω in eachindex(ωc)
+            z = 1 / (g2 - ωc[iω]^2)
+            add_orb = kweight .* (real(z) .* Porb .- real(z * (2 * g2 * z + 1)) .* Q)
+            for (f, ef) in enumerate(efs)
+                E[n] < ef <= E[l] || continue
+                @views orb[:, :, f, iω] .+= add_orb
+                Pspn === nothing || (@views spn[:, :, f, iω] .+= (kweight * real(z)) .* Pspn)
+            end
+        end
+    end
+    return orb, spn
 end
 
 const _GYRO_SYMHDR = "#                             |                                      symmetric part                                     ||              asymmetric part              |"

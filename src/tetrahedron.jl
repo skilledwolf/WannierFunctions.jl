@@ -1,183 +1,271 @@
-# Tetrahedron-method spin Hall conductivity (Ghim–Park PRB 106, 075126 (2022) with the
-# Kawamura PRB 89, 094515 (2014) optimized-tetrahedron correction), as in postw90's
-# berry_get_shc_tetrahedron. Replaces the Gaussian energy-smearing of shc_fermiscan with an
-# analytic per-tetrahedron integration of the band-resolved integrand imjv (see shc_imjv),
-# needing no smearing width. Exact conventions in docs/reference-notes/tetrahedron-shc.md.
+# Spin Hall conductivity by the analytic tetrahedron method.
 #
-# The pure-numerical integration kernels (P-matrix, stencil, tet_spinhall, tet_integral, …) are
-# a verbatim port of tetrahedron.F90 in tetrahedron_kernels.jl.
+#   σ(ω) = (10⁸ e²/ħV)/2 · ⟨ Σ_n Σ_{m≠n} (−2) f_n J_nm / (Δ² − (ω + i0)²) ⟩_BZ ,  Δ = E_m − E_n,
+#
+# with J_nm = Im(j_nm v_mn) the spin-current/velocity product of Ryoo, Park and Souza,
+# PRB 99, 235113 (2019). J is antisymmetric, so only the part of the zone where exactly one
+# band of a pair is occupied contributes; the integral is taken over that region directly.
+#
+# Per tetrahedron of the mesh: E_n, E_m and J_nm are replaced by linear functions (20-point
+# correction of Kawamura et al.), the region E_o < E_F ≤ E_e is cut out (Blöchl et al.) and
+# each piece is integrated in closed form with the weights of `tetrahedron_kernels.jl`.
+# Mesh points are k = ((i,j,l) + ½)/N.
 
 using LinearAlgebra
 using StaticArrays
 
-const MESH_SHIFT = 0.5      # half-cell grid shift (avoids Γ)
+# A mesh cell is divided into six tetrahedra around one of its four main diagonals. With the
+# diagonal running from corner c₀ along the signs s (one sign per axis), every order (a, b, c)
+# of the three axes gives the tetrahedron c₀, c₀ + s_a e_a, c₀ + s_a e_a + s_b e_b, c₀ + s:
+# the six paths along cell edges from one end of the diagonal to the other.
+const _AXIS_ORDERS = ((1, 2, 3), (2, 3, 1), (3, 1, 2), (1, 3, 2), (3, 2, 1), (2, 1, 3))
 
-# imjv exactly as berry_get_shc_tetrahedron builds it (Qiao method): the bare-velocity
-# anticommutator spin-velocity ½{v_α, σ_γ} with the SR_R/SHR_R corrections, contracted with
-# the covariant velocity v_β = VV0_β − i A_β (ε_m−ε_n). This differs on the discrete grid from
-# the QZYZ18 D_h form of shc_imjv (equal only at exact interpolation), so the tetrahedron path
-# must use this construction to reproduce the reference.
-function _tetra_imjv(sm::ShcModel, kf::SVector{3,Float64}, γ::Int, α::Int, β::Int,
-                     kw::BerryKWork=BerryKWork(num_wann(sm.bm)))
-    bm = sm.bm
-    nw = num_wann(bm)
-    kd = _berry_kdata!(kw, bm, kf)
-    E, U = kd.E, kd.U
-    VV0α = kd.dHh[α]                                    # U†∂_αH U (bare velocity)
-    VV0β = kd.dHh[β]
-    SS = U' * _ft_op(bm, (@view sm.SSr[:, :, :, γ]), kf) * U
-    SAA = U' * _ft_op(bm, (@view sm.SRr[:, :, :, γ, α]), kf) * U
-    SBB = U' * _ft_op(bm, (@view sm.SHRr[:, :, :, γ, α]), kf) * U
-    AAβ = U' * kd.A[β] * U                              # rotated Berry connection (no D_h)
-    spinVel0 = VV0α * SS .+ SS * VV0α
-    spinVel = similar(spinVel0)
-    for m in 1:nw, n in 1:nw
-        spinVel[n, m] = (spinVel0[n, m]
-                         - im * (E[m] * SAA[n, m] - SBB[n, m])
-                         + im * (E[n] * conj(SAA[m, n]) - conj(SBB[m, n]))) / 2
-    end
-    imjv = zeros(nw, nw)
-    for m in 1:nw, n in 1:nw
-        vβ = VV0β[m, n] - im * AAβ[m, n] * (E[n] - E[m])   # VV(m,n,β), reference berry.F90:3232
-        imjv[n, m] = imag(spinVel[n, m] * vβ)
-    end
-    return E, imjv
+function _cell_tetrahedra(signs::NTuple{3,Int})
+    start = SVector{3,Int}(ntuple(d -> signs[d] > 0 ? 0 : 1, 3))
+    step(d) = SVector{3,Int}(ntuple(c -> c == d ? signs[d] : 0, 3))
+    return [(start, start + step(a), start + step(a) + step(b), start + step(a) + step(b) + step(c))
+            for (a, b, c) in _AXIS_ORDERS]
 end
 
-# Build imjv[n,m] and eig on the padded cell-offset grid cx,cy,cz ∈ -1 .. mesh+1
-# (k = (offset+0.5)/mesh, wrapped). Flat arrays (nw[, nw], nx, ny, nz): one contiguous
-# allocation instead of O(nx·ny·nz) heap objects, and cache-friendly cube gathers.
-function _tetra_grid(sm, kmesh::NTuple{3,Int}, γ::Int, α::Int, β::Int)
-    m1, m2, m3 = kmesh
-    ax = collect(-1:m1+1); ay = collect(-1:m2+1); az = collect(-1:m3+1)
-    nx, ny, nz = length(ax), length(ay), length(az)
+# The shortest main diagonal of the mesh cell gives the most compact tetrahedra, hence the
+# smallest interpolation error.
+function _shortest_diagonal(lattice::Lattice, mesh::NTuple{3,Int})
+    candidates = ((1, 1, 1), (1, 1, -1), (1, -1, 1), (-1, 1, 1))
+    # the tiny bias keeps the choice fixed when several diagonals are equally long
+    len(s, i) = norm(lattice.B * (collect(s) ./ collect(mesh))) * (1 + 1e-9 * i)
+    return candidates[argmin([len(s, i) for (i, s) in enumerate(candidates)])]
+end
+
+# Mesh offsets (−1…2 in each direction) of the 20 samples of each of the six tetrahedra.
+_tetra_sample_offsets(signs::NTuple{3,Int}) =
+    [NTuple{3,Int}(sum(λ[c] * corners[c] for c in 1:4))
+     for λ in TETRA_POINTS, corners in _cell_tetrahedra(signs)]
+
+# Corner gaps Δ = E_e − E_o are positive inside the region E_o < E_F ≤ E_e and vanish where
+# the two linear bands cross at E_F. Along such a line ∫ J/Δ² diverges logarithmically; the
+# divergence cancels against the region with the two bands interchanged, provided both are
+# regularised alike. This is done by keeping the corner gaps of every piece above this floor
+# (eV), which amounts to Δ → Δ + floor in the immediate vicinity of the line.
+const _STATIC_GAP_FLOOR = 1.0e-9
+
+"Samples on the shifted mesh: band energies `E[n, ik]` and numerators `J[n, m, ik]`."
+struct _TetraSamples
+    mesh::NTuple{3,Int}
+    offsets::Matrix{NTuple{3,Int}}     # [sample, tetrahedron]: mesh offsets from the cell
+    E::Matrix{Float64}
+    J::Array{Float64,3}
+end
+
+@inline function _mesh_index(mesh::NTuple{3,Int}, i::Int, j::Int, l::Int)
+    return 1 + mod(i, mesh[1]) + mesh[1] * (mod(j, mesh[2]) + mesh[2] * mod(l, mesh[3]))
+end
+
+function _shc_tetra_samples(sm, mesh::NTuple{3,Int}, γ::Int, α::Int, β::Int;
+                            diagonal::NTuple{3,Int}=_shortest_diagonal(sm.bm.lattice, mesh))
     nw = num_wann(sm.bm)
-    imjv = Array{Float64,5}(undef, nw, nw, nx, ny, nz)
-    eig = Array{Float64,4}(undef, nw, nx, ny, nz)
-    pts = [(ix, iy, iz) for ix in 1:nx for iy in 1:ny for iz in 1:nz]
+    nk = prod(mesh)
+    kpoints = Vector{SVector{3,Float64}}(undef, nk)
+    for l in 0:mesh[3]-1, j in 0:mesh[2]-1, i in 0:mesh[1]-1
+        kpoints[_mesh_index(mesh, i, j, l)] =
+            SVector((i + 0.5) / mesh[1], (j + 0.5) / mesh[2], (l + 0.5) / mesh[3])
+    end
+    offsets = _tetra_sample_offsets(diagonal)
+    samples = _TetraSamples(mesh, offsets, zeros(nw, nk), zeros(nw, nw, nk))
     threaded_ksum(
-        (st, p) -> begin
-            ix, iy, iz = pts[p]
-            kf = SVector((ax[ix] + MESH_SHIFT) / m1, (ay[iy] + MESH_SHIFT) / m2,
-                         (az[iz] + MESH_SHIFT) / m3)
-            E, jv = _tetra_imjv(sm, kf, γ, α, β, st.work)
-            eig[:, ix, iy, iz] = E
-            imjv[:, :, ix, iy, iz] = jv
-        end,
-        () -> (work=BerryKWork(nw),),
-        length(pts))
-    return imjv, eig, ax, ay, az
+        (st, ik) -> _shc_tetra_sample!(samples, ik, sm, kpoints[ik], γ, α, β, st.work,
+                                       st.scratch),
+        () -> (work=BerryKWork(nw), scratch=ShcKScratch(nw)),
+        nk)
+    return samples
 end
 
-# cell-offset → padded array index (offset o ∈ -1..mesh+1 → index o+2)
-@inline _cidx(o::Int) = o + 2
-
-"""
-    shc_tetra(sm; kmesh, fermi_energies=nothing, freqs=nothing, fermi_energy=nothing,
-              γ=3, α=1, β=2, cutoff=1e-4, avoid_deg=3e-4) -> Vector
-
-Tetrahedron-method spin Hall conductivity in (ħ/e)·S/cm. Pass `fermi_energies` for a Fermi
-scan (ω = 0, real output) or `freqs` + `fermi_energy` for a frequency scan (complex output).
-`cutoff` = `tetrahedron_cutoff`, `avoid_deg` = `tetrahedron_avoid_degeneracy`.
-"""
-function shc_tetra(sm::Union{ShcModel,ShcRyooModel}; kmesh::NTuple{3,Int},
-                   fermi_energies::Union{Nothing,Vector{Float64}}=nothing,
-                   freqs::Union{Nothing,Vector{Float64}}=nothing,
-                   fermi_energy::Union{Nothing,Float64}=nothing,
-                   γ::Int=3, α::Int=1, β::Int=2,
-                   cutoff::Float64=1e-4, avoid_deg::Float64=3e-4)
-    freq_scan = freqs !== nothing
-    if freq_scan
-        fermi_energy !== nothing || error("shc_tetra freq scan needs a single fermi_energy")
-        scan = freqs
-    else
-        fermi_energies !== nothing || error("shc_tetra needs fermi_energies or freqs")
-        scan = fermi_energies
+function _shc_tetra_sample!(samples::_TetraSamples, ik::Int, sm, kf, γ, α, β, work, scratch)
+    E, J = shc_numerators!(scratch, sm, kf, γ, α, β, work)
+    nw = length(E)
+    for n in 1:nw
+        samples.E[n, ik] = E[n]
     end
-    nscan = length(scan)
-    bm = sm.bm
-    nw = num_wann(bm)
-    m1, m2, m3 = kmesh
-
-    imjv, eig, ax, ay, az = _tetra_grid(sm, kmesh, γ, α, β)
-    P = tet_p_matrix()
-    TA = tet_array()
-
-    # accumulate per interior cube (chunked over threads, per-chunk buffers reused)
-    cubes = [(cx, cy, cz) for cx in 0:m1-1 for cy in 0:m2-1 for cz in 0:m3-1]
-    ef0 = freq_scan ? fermi_energy : 0.0
-    states = threaded_ksum(
-        (st, ci) -> _tetra_cube!(st, cubes[ci], imjv, eig, P, TA, kmesh, scan, freq_scan,
-                                 ef0, nw, cutoff, avoid_deg),
-        () -> (acc=zeros(ComplexF64, nscan), gidx=Matrix{Int}(undef, 3, 64),
-               kc=Matrix{Float64}(undef, 3, 64), Fopt=zero(MVector{20,Float64}),
-               E1opt=zero(MVector{20,Float64}), E2opt=zero(MVector{20,Float64})),
-        length(cubes))
-    total = sum(st.acc for st in states)
-    fac = 1.0e8 * ELEM_CHARGE_SI^2 / (HBAR_SI * cell_volume(bm.lattice)) / 2.0
-    total .*= fac
-    return freq_scan ? total : real.(total)
+    for m in 1:nw, n in 1:nw
+        samples.J[n, m, ik] = n == m ? 0.0 : J[n, m]
+    end
+    return nothing
 end
 
-# Per-cube body: gather the 64-point super-block (idx = 16*l + 4*k + i + 1, i,k,l ∈ 0..3),
-# contract with the Kawamura P-matrix, and integrate the 6 tetrahedra for every band pair.
-function _tetra_cube!(st, cube::NTuple{3,Int}, imjv::Array{Float64,5}, eig::Array{Float64,4},
-                      P::SMatrix{4,20,Float64,80}, TA::SMatrix{6,20,Int,120},
-                      kmesh::NTuple{3,Int}, scan::Vector{Float64}, freq_scan::Bool,
-                      ef0::Float64, nw::Int, cutoff::Float64, avoid_deg::Float64)
-    m1, m2, m3 = kmesh
-    cx, cy, cz = cube
-    acc = st.acc
-    gidx = st.gidx
-    kc = st.kc
-    for l in 0:3, k in 0:3, i in 0:3
-        idx = 16l + 4k + i + 1
-        gidx[1, idx] = _cidx(cx + i - 1)
-        gidx[2, idx] = _cidx(cy + k - 1)
-        gidx[3, idx] = _cidx(cz + l - 1)
-        kc[1, idx] = (cx + i - 1 + MESH_SHIFT) / m1
-        kc[2, idx] = (cy + k - 1 + MESH_SHIFT) / m2
-        kc[3, idx] = (cz + l - 1 + MESH_SHIFT) / m3
+"What to integrate: a Fermi-level scan at ω = 0 or a frequency scan at one Fermi level."
+struct _TetraScan
+    fermi_energies::Vector{Float64}
+    freqs::Vector{Float64}             # empty for the static Fermi scan
+    avoid_deg::Float64
+    cut_variant::Int
+end
+_isstatic(scan::_TetraScan) = isempty(scan.freqs)
+_noutput(scan::_TetraScan) = _isstatic(scan) ? length(scan.fermi_energies) : length(scan.freqs)
+
+"Per-task scratch: corrected corner values of one tetrahedron and band-pair bookkeeping."
+struct _TetraScratch
+    acc::Vector{ComplexF64}
+    E::Vector{SVector{4,Float64}}          # corrected corner energies per band
+    J::Matrix{SVector{4,Float64}}          # corrected corner numerators per ordered pair
+    whole::Matrix{Float64}                 # static integral over the uncut tetrahedron
+    skip::Matrix{Bool}                     # pair degenerate at all four corners
+end
+_TetraScratch(nw::Int, nout::Int) =
+    _TetraScratch(zeros(ComplexF64, nout), zeros(SVector{4,Float64}, nw),
+                  zeros(SVector{4,Float64}, nw, nw), zeros(nw, nw), zeros(Bool, nw, nw))
+
+# Corrected corner values: the 4×20 matrix of Kawamura et al. applied to the 20 samples.
+function _corrected_corners!(st::_TetraScratch, s::_TetraSamples, i::Int, j::Int, l::Int,
+                             itet::Int)
+    fill!(st.E, zero(SVector{4,Float64}))
+    fill!(st.J, zero(SVector{4,Float64}))
+    nw = length(st.E)
+    for p in 1:20
+        off = s.offsets[p, itet]
+        ik = _mesh_index(s.mesh, i + off[1], j + off[2], l + off[3])
+        c = TETRA_CORRECTION[:, p]
+        @inbounds for n in 1:nw
+            st.E[n] += c * s.E[n, ik]
+        end
+        @inbounds for m in 1:nw, n in 1:nw
+            st.J[n, m] += c * s.J[n, m, ik]
+        end
     end
-    Fopt = st.Fopt
-    E1opt = st.E1opt
-    E2opt = st.E2opt
-    nscan = length(scan)
-    @inbounds for itet in 1:6
-        v1, v2, v3, v4 = TA[itet, 1], TA[itet, 2], TA[itet, 3], TA[itet, 4]
-        # column kk = kc[:, verts[kk+1]] − kc[:, verts[1]] (column-major constructor)
-        tt = SMatrix{3,3,Float64,9}(
-            kc[1, v2] - kc[1, v1], kc[2, v2] - kc[2, v1], kc[3, v2] - kc[3, v1],
-            kc[1, v3] - kc[1, v1], kc[2, v3] - kc[2, v1], kc[3, v3] - kc[3, v1],
-            kc[1, v4] - kc[1, v1], kc[2, v4] - kc[2, v1], kc[3, v4] - kc[3, v1])
-        for n in 1:nw, m in 1:nw
-            n == m && continue
-            for pt in 1:20
-                q = TA[itet, pt]
-                gx, gy, gz = gidx[1, q], gidx[2, q], gidx[3, q]
-                Fopt[pt] = imjv[n, m, gx, gy, gz]
-                E1opt[pt] = eig[n, gx, gy, gz]
-                E2opt[pt] = eig[m, gx, gy, gz]
-            end
-            # P-matrix contraction to the 4 corrected corner values (one static matvec)
-            Ftet = P * SVector(Fopt)
-            E1tet = P * SVector(E1opt)
-            E2tet = P * SVector(E2opt)
-            for s in 1:nscan
-                ω = freq_scan ? scan[s] : 0.0
-                Ef = freq_scan ? ef0 : scan[s]
-                if ω == 0.0
-                    v = tet_spinhall(Ftet, E1tet, E2tet, tt, 0.0, Ef, 3, cutoff, avoid_deg)
-                    acc[s] -= v
-                else
-                    re = (tet_spinhall(Ftet, E1tet, E2tet, tt, -ω, Ef, 1, cutoff, avoid_deg) -
-                          tet_spinhall(Ftet, E1tet, E2tet, tt, ω, Ef, 1, cutoff, avoid_deg)) / (2ω)
-                    im_ = pi * (tet_spinhall(Ftet, E1tet, E2tet, tt, -ω, Ef, 2, cutoff, avoid_deg) +
-                                tet_spinhall(Ftet, E1tet, E2tet, tt, ω, Ef, 2, cutoff, avoid_deg)) / (2ω)
-                    acc[s] -= complex(re, im_)
+    return nothing
+end
+
+# Calls f(Δ, F, volume) for the pieces of the region E_o < E_F ≤ E_e of one tetrahedron:
+# corner values of the gap E_e − E_o and of F, and the fraction of the volume.
+@inline function _foreach_piece(f::Fn, Eo::SVector{4,Float64}, Ee::SVector{4,Float64},
+                                F::SVector{4,Float64}, ef::Float64, variant::Int) where {Fn}
+    no, below = cut_below(Eo, ef; variant)
+    for a in 1:no
+        Pa = below[a]
+        ne, above = cut_below(-(Pa' * Ee), -ef; variant, inclusive=true)     # E_e ≥ E_F
+        for b in 1:ne
+            Q = Pa * above[b]
+            f(Q' * (Ee - Eo), Q' * F, abs(det(Q)))
+        end
+    end
+    return nothing
+end
+
+"∫ F/Δ² over one piece, in units of its |det t|; Δ > 0 there (see `_STATIC_GAP_FLOOR`)."
+@inline _static_piece(Δ::SVector{4,Float64}, F::SVector{4,Float64}) =
+    dot(F, tetra_weights(InverseSquareKernel(), max.(Δ, _STATIC_GAP_FLOOR)))
+
+# ∫ F/(Δ² − (ω + i0)²) over one piece, ω ≠ 0, from
+#   1/(Δ² − (ω+i0)²) = [PV 1/(Δ−ω) − PV 1/(Δ+ω)]/2ω + iπ [δ(Δ−ω) + δ(Δ+ω)]/2ω .
+@inline function _dynamic_piece(Δ::SVector{4,Float64}, F::SVector{4,Float64}, ω::Float64)
+    pv = tetra_weights(PrincipalValueKernel(), Δ .- ω) -
+         tetra_weights(PrincipalValueKernel(), Δ .+ ω)
+    δs = tetra_weights(DeltaKernel(), Δ .- abs(ω)) + tetra_weights(DeltaKernel(), Δ .+ abs(ω))
+    return complex(dot(F, pv) / (2ω), π * dot(F, δs) / (2ω))
+end
+
+# One tetrahedron: add ∫ Σ_{o≠e} [E_o < E_F ≤ E_e] J_oe K(E_e − E_o) to st.acc.
+function _tetra_integrate!(st::_TetraScratch, scan::_TetraScan)
+    nw = length(st.E)
+    static = _isstatic(scan)
+    fill!(st.whole, NaN)
+    # ω = 0: 1/Δ² is not integrable where bands stay degenerate (Kramers pairs); such a pair is
+    # left out if all four corner gaps of the uncut tetrahedron are below avoid_deg.
+    for e in 1:nw, o in 1:nw
+        st.skip[o, e] = o == e || maximum(abs, st.E[e] - st.E[o]) < scan.avoid_deg
+    end
+    for (ie, ef) in enumerate(scan.fermi_energies), o in 1:nw
+        Eo = st.E[o]
+        minimum(Eo) < ef || continue
+        for e in 1:nw
+            Ee = st.E[e]
+            (e != o && maximum(Ee) >= ef) || continue
+            F = st.J[o, e]
+            if !static
+                _add_dynamic!(st.acc, scan.freqs, Eo, Ee, F, ef, st.skip[o, e], scan.cut_variant)
+            elseif st.skip[o, e]
+                continue
+            elseif maximum(Eo) < ef && minimum(Ee) >= ef       # uncut: the same for many E_F
+                isnan(st.whole[o, e]) && (st.whole[o, e] = _static_piece(Ee - Eo, F))
+                st.acc[ie] += st.whole[o, e]
+            else
+                acc = st.acc
+                _foreach_piece(Eo, Ee, F, ef, scan.cut_variant) do Δ, Fp, vol
+                    acc[ie] += vol * _static_piece(Δ, Fp)
                 end
             end
         end
     end
     return nothing
+end
+
+function _add_dynamic!(acc::Vector{ComplexF64}, freqs::Vector{Float64}, Eo, Ee, F, ef,
+                       skip_static::Bool, variant::Int)
+    _foreach_piece(Eo, Ee, F, ef, variant) do Δ, Fp, vol
+        for (iw, ω) in enumerate(freqs)
+            if ω != 0
+                acc[iw] += vol * _dynamic_piece(Δ, Fp, ω)
+            elseif !skip_static
+                acc[iw] += vol * _static_piece(Δ, Fp)
+            end
+        end
+    end
+    return nothing
+end
+
+function _tetra_cell!(st::_TetraScratch, samples::_TetraSamples, scan::_TetraScan, icell::Int)
+    n1, n2, _ = samples.mesh
+    i, j, l = (icell - 1) % n1, ((icell - 1) ÷ n1) % n2, (icell - 1) ÷ (n1 * n2)
+    for itet in 1:6
+        _corrected_corners!(st, samples, i, j, l, itet)
+        _tetra_integrate!(st, scan)
+    end
+    return nothing
+end
+
+# BZ average of Σ_n Σ_{m≠n} f_n J_nm / (Δ² − (ω+i0)²): every tetrahedron has |det t| = 1/N_cells.
+function _tetra_bz_average(samples::_TetraSamples, scan::_TetraScan)
+    nw = size(samples.E, 1)
+    ncells = prod(samples.mesh)
+    states = threaded_ksum((st, icell) -> _tetra_cell!(st, samples, scan, icell),
+                           () -> _TetraScratch(nw, _noutput(scan)), ncells)
+    return sum(st.acc for st in states) ./ ncells
+end
+
+"""
+    shc_tetra(sm; kmesh, fermi_energies=nothing, freqs=nothing, fermi_energy=nothing,
+              γ=3, α=1, β=2, cutoff=1e-4, avoid_deg=3e-4, cut_variant=1)
+
+Spin Hall conductivity σ^{spin γ}_{αβ} in (ħ/e)·S/cm by the tetrahedron method on the
+`kmesh` shifted by half a cell, with the higher-order correction of Kawamura et al.
+`sm` is an `ShcModel` or an `ShcRyooModel`.
+
+- `fermi_energies`: static conductivity for each Fermi level → `Vector{Float64}`.
+- `freqs` and `fermi_energy`: σ(ω) on the frequency list (eV) → `Vector{ComplexF64}`.
+
+`avoid_deg` (eV): at ω = 0 a band pair is left out in a tetrahedron where all four corner gaps
+are below it (degenerate pairs). `cutoff` is accepted for compatibility of input files and
+has no effect: the weights are evaluated by a series in the spread of close corner energies,
+without moving them. `cut_variant` (1 or 2) selects the triangulation of the cut tetrahedra;
+the result does not depend on it. All bands enter: an upper energy limit applied to single
+mesh points would spoil the 20-point fit. A band exactly at the Fermi level counts as empty.
+"""
+function shc_tetra(sm::Union{ShcModel,ShcRyooModel}; kmesh::NTuple{3,Int},
+                   fermi_energies::Union{Nothing,AbstractVector{<:Real}}=nothing,
+                   freqs::Union{Nothing,AbstractVector{<:Real}}=nothing,
+                   fermi_energy::Union{Nothing,Real}=nothing,
+                   γ::Int=3, α::Int=1, β::Int=2, cutoff::Real=1e-4,
+                   avoid_deg::Real=3e-4, cut_variant::Int=1)
+    static = freqs === nothing
+    if static
+        fermi_energies === nothing &&
+            error("shc_tetra: give fermi_energies, or freqs and fermi_energy")
+        scan = _TetraScan(collect(Float64, fermi_energies), Float64[], avoid_deg, cut_variant)
+    else
+        fermi_energy === nothing && error("shc_tetra: a frequency scan needs fermi_energy")
+        scan = _TetraScan([Float64(fermi_energy)], collect(Float64, freqs), avoid_deg,
+                          cut_variant)
+    end
+    samples = _shc_tetra_samples(sm, kmesh, γ, α, β)
+    prefactor = 1.0e8 * ELEM_CHARGE_SI^2 / (HBAR_SI * cell_volume(sm.bm.lattice)) / 2.0
+    σ = (-2 * prefactor) .* _tetra_bz_average(samples, scan)
+    return static ? real.(σ) : σ
 end

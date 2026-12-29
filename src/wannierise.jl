@@ -1,16 +1,18 @@
-# Maximal-localisation iteration (Marzari–Vanderbilt gauge optimisation) for the
-# num_bands == num_wann case. Mirrors `wann_main` in the reference `src/wannierise.F90`:
-# analytic Ω gradient, Fletcher–Reeves conjugate-gradient search direction, parabolic line
-# search, and a unitary update U ← U·exp(ΔW) via the matrix exponential of an anti-Hermitian
-# generator. See docs/reference-notes/localization.md for the exact conventions.
+# Maximal localisation (Marzari & Vanderbilt, PRB 56, 12847 (1997)): the gradient of the spread
+# with respect to the gauge, and two conjugate-gradient minimisers that update U ← U·exp(X) with
+# X anti-Hermitian at each k.
 
 using LinearAlgebra
 
-"exp of an anti-Hermitian matrix `X`, via the Hermitian eigendecomposition of i·X."
-function expm_antiherm(X::AbstractMatrix{ComplexF64})
-    F = eigen(Hermitian(im .* X))        # i·X = V diag(ev) V†,  ev real
-    return F.vectors * Diagonal(cis.(-F.values)) * F.vectors'
-end
+"""
+Eigenvalues and eigenvectors of the Hermitian matrix in the upper triangle of `H`, which is
+overwritten. QR iteration, because the default solver of `eigen` (MRRR) can return vectors of nearly
+equal eigenvalues that are orthogonal to 1e-8 only, and the gauge must stay unitary to rounding.
+"""
+_hermitian_eigen!(H::Matrix{ComplexF64}) = LAPACK.syev!('V', 'U', H)
+
+"exp of an anti-Hermitian matrix `X`."
+expm_antiherm(X::AbstractMatrix{ComplexF64}) = expm_all(reshape(Array(X), size(X)..., 1))[:, :, 1]
 
 "Per-k anti-Hermitian generators → per-k unitary rotations."
 expm_all(gen::Array{ComplexF64,3}) =
@@ -22,9 +24,9 @@ function expm_all!(R::Array{ComplexF64,3}, gen::Array{ComplexF64,3})
     threaded_ksum(
         (st, k) -> begin
             st.t1 .= im .* @view gen[:, :, k]        # i·X is Hermitian
-            F = eigen!(Hermitian(st.t1))
-            st.t2 .= F.vectors .* transpose(cis.(-F.values))
-            mul!((@view R[:, :, k]), st.t2, F.vectors')
+            values, V = _hermitian_eigen!(st.t1)
+            st.t2 .= V .* transpose(cis.(.-values))
+            mul!((@view R[:, :, k]), st.t2, V')
         end,
         () -> (t1=zeros(ComplexF64, nw, nw), t2=zeros(ComplexF64, nw, nw)),
         nk)
@@ -56,105 +58,113 @@ function apply_rotation!(U::Array{ComplexF64,3}, Mrot::Array{ComplexF64,4},
 end
 
 """
-    omega_gradient(Mrot, bv, centres) -> G
+    _column_gradient(factor, Mrot) -> G
 
-Analytic gradient dΩ/dW as the anti-Hermitian matrix `G[:,:,k]`, following `wann_domega`:
-`G = (4/N_k) Σ_{k,b} w_b ( A[R] − S[T] )` with `R_{mn}=M_{mn}·conj(M_nn)`,
-`R̃_{mn}=M_{mn}/M_nn`, `q_n = Im ln M_nn + b·r_n`.
+Descent field of a spread functional that depends on the gauge only through the diagonal overlaps
+M_nn(k,b). `factor(mnn, n, b, k)` returns the complex number c_n(k,b) by which such a functional
+weights column n of M(k,b); then
+
+    G_k = (4/N_k) A[ Σ_b M(k,b) diag(c(k,b)) ],     A[Y] = (Y − Y†)/2.
+
+Derivation. Under U_k ← U_k exp(X_k), δM(k,b) = M X_{k+b} − X_k M. The set of b is closed under
+b → −b and M(k+b,−b) = M(k,b)†, so both terms contribute equally to a real functional. For
+δΩ = (2/N_k) Σ_{kbn} w_b Re[(−z̄_n − i q_n/M_nn) δM_nn] (modulus and phase parts) this gives
+δΩ = −Re⟨G, X⟩ with c_n = w_b (z̄_n + i q_n/M_nn).
 """
-function omega_gradient(Mrot::Array{ComplexF64,4}, bv::BVectors, centres::Matrix{Float64};
-                        guides::Union{Nothing,Matrix{Float64}}=nothing)
-    nw = size(Mrot, 1); nntot = size(Mrot, 3); nk = size(Mrot, 4)
+function _column_gradient(factor::F, Mrot::Array{ComplexF64,4}) where {F}
+    nw, _, nntot, nk = size(Mrot)
     G = zeros(ComplexF64, nw, nw, nk)
     @maybe_threads (nk >= THREAD_MIN) for k in 1:nk
-      # thread-local scratch
-      lnt = Vector{Float64}(undef, nw)      # w_b · Im ln M_nn
-      rnkb = Vector{Float64}(undef, nw)     # b · r_n
-      mnn = Vector{ComplexF64}(undef, nw)
-      for b in 1:nntot
-        w = bv.wb[b, k]
-        bx, by, bz = bv.bvec[1, b, k], bv.bvec[2, b, k], bv.bvec[3, b, k]
-        @inbounds for n in 1:nw
-            mnn[n] = Mrot[n, n, b, k]
-            lnt[n] = w * _guided_imln(mnn[n], guides, n, bx, by, bz)
-            rnkb[n] = bx * centres[1, n] + by * centres[2, n] + bz * centres[3, n]
+        Gk = @view G[:, :, k]
+        for b in 1:nntot
+            _add_scaled_columns!(Gk, factor, Mrot, b, k)
         end
-        @inbounds for n in 1:nw, m in 1:nw
-            mmn = Mrot[m, n, b, k]
-            mnm = Mrot[n, m, b, k]
-            crt_mn = mmn / mnn[n]
-            crt_nm = mnm / mnn[m]
-            cr_mn = mmn * conj(mnn[n])
-            cr_nm = mnm * conj(mnn[m])
-            # A[R] = (R − R†)/2
-            G[m, n, k] += w * 0.5 * (cr_mn - conj(cr_nm))
-            # −S[T], with T split into the w_b-carrying ln part and the explicit-w_b rnkb part
-            G[m, n, k] -= (crt_mn * lnt[n] + conj(crt_nm * lnt[m])) * complex(0.0, -0.5)
-            G[m, n, k] -= w * (crt_mn * rnkb[n] + conj(crt_nm * rnkb[m])) * complex(0.0, -0.5)
-        end
-      end
+        _antihermitian_part!(Gk, 4 / nk)
     end
-    G .*= (4.0 / nk)
     return G
 end
 
-# Preconditioner: real-space Lorentzian low-pass filter of the gradient (precond-cg.md).
-# g_R = (1/N_k) Σ_k e^{-i2πk·R} G_k ; g_R *= 1/(1+|R|²/α), α = 10·Ω/nw ; g̃_k = Σ_R e^{+i2πk·R} g_R/ndegen.
-# With the filter ≡ 1 the forward+backward pair is the identity, so it is purely the R-weighting.
-function _precond_filter(G::Array{ComplexF64,3}, pc::NamedTuple, om_tot::Float64, nw::Int)
-    kfrac, irvec, ndegen, Rcart = pc.kfrac, pc.irvec, pc.ndegen, pc.Rcart
-    nk = size(G, 3); nr = length(irvec)
-    α = 10.0 * om_tot / nw
-    gR = zeros(ComplexF64, nw, nw, nr)
-    for ir in 1:nr
-        R = SVector{3,Float64}(irvec[ir]...)
-        acc = @view gR[:, :, ir]
-        for k in 1:nk
-            fac = cis(-TWOPI * dot(kfrac[k], R)) / nk
-            @views acc .+= fac .* G[:, :, k]
-        end
-        acc .*= 1.0 / (1.0 + dot(Rcart[ir], Rcart[ir]) / α)
-    end
-    Gp = zeros(ComplexF64, nw, nw, nk)
-    for k in 1:nk
-        acc = @view Gp[:, :, k]
-        for ir in 1:nr
-            fac = cis(TWOPI * dot(kfrac[k], SVector{3,Float64}(irvec[ir]...))) / ndegen[ir]
-            @views acc .+= fac .* gR[:, :, ir]
+"Y ← Y + M(k,b)·diag(c), skipping the columns with c = 0."
+function _add_scaled_columns!(Y, factor::F, Mrot, b::Int, k::Int) where {F}
+    @inbounds for n in axes(Y, 2)
+        c = factor(Mrot[n, n, b, k], n, b, k)::ComplexF64
+        iszero(c) && continue
+        @simd for m in axes(Y, 1)
+            Y[m, n] += Mrot[m, n, b, k] * c
         end
     end
-    return Gp
 end
 
-# Parabolic line search (internal_optimal_step): returns (alphamin, falphamin, lquad).
-function optimal_step(wann_om::Float64, trial_om::Float64, doda0::Float64, trial_step::Float64)
-    fac = trial_om - wann_om
-    local shift
-    if abs(fac) > floatmin(Float64)
-        fac = 1.0 / fac
-        shift = 1.0
-    else
-        fac = 1.0e6
-        shift = fac * trial_om - fac * wann_om
+"Y ← scale·(Y − Y†)/2, in place."
+function _antihermitian_part!(Y, scale::Float64)
+    @inbounds for n in axes(Y, 2), m in 1:n
+        y = (scale / 2) * (Y[m, n] - conj(Y[n, m]))
+        Y[m, n] = y
+        Y[n, m] = -conj(y)
     end
-    eqb = fac * doda0
-    eqa = shift - eqb * trial_step
-    local alphamin, falphamin, lquad
-    if abs(eqa / (fac * wann_om)) > eps(Float64)
-        lquad = true
-        alphamin = -0.5 * eqb / eqa * trial_step^2
-        falphamin = wann_om - 0.25 * eqb^2 / (fac * eqa) * trial_step^2
-    else
-        lquad = false
-        alphamin = trial_step
-        falphamin = trial_om
+end
+
+"""
+Column weight c_n = w_b (M̄_nn + i q/M_nn) of the spread functionals built on ⟨r²⟩_n; q is the phase
+derivative φ_n + b·r_n. The phase of a vanishing overlap is undefined: such a pair has no phase term.
+"""
+@inline _spread_column_weight(mnn::ComplexF64, q::Float64, w::Float64) =
+    iszero(mnn) ? 0.0im : w * (conj(mnn) + im * q / mnn)
+
+"b·r_n for the b-vector `b` of k-point `k` and column `n` of the 3 × num_wann matrix `r`."
+@inline _b_dot(bv::BVectors, b::Int, k::Int, r::Matrix{Float64}, n::Int) =
+    @inbounds bv.bvec[1, b, k] * r[1, n] + bv.bvec[2, b, k] * r[2, n] + bv.bvec[3, b, k] * r[3, n]
+
+"""
+    omega_gradient(Mrot, bv, centres; guides=nothing) -> G
+
+Gradient of the Marzari–Vanderbilt spread (PRB 56, 12847, Sec. IV) in the current gauge, given its
+Wannier centres. `G[:, :, k]` is anti-Hermitian and points downhill: under
+U_k ← U_k exp(s X_k/4W), W = Σ_b w_b, the spread changes at the rate −Re⟨G, X⟩/4W.
+`guides` selects the branch of Im ln M_nn, as in [`compute_spread`](@ref).
+"""
+function omega_gradient(Mrot::Array{ComplexF64,4}, bv::BVectors, centres::Matrix{Float64};
+                        guides::Union{Nothing,Matrix{Float64}}=nothing)
+    return _column_gradient(Mrot) do mnn, n, b, k
+        φ = _guided_imln(mnn, guides, n, bv.bvec[1, b, k], bv.bvec[2, b, k], bv.bvec[3, b, k])
+        q = φ + _b_dot(bv, b, k, centres, n)
+        _spread_column_weight(mnn, q, bv.wb[b, k])
     end
-    if doda0 * alphamin > 0.0
-        lquad = false
-        alphamin = trial_step
-        falphamin = trial_om
+end
+
+"""
+    _precond_filter(G, pc, total_spread, nw) -> Gp
+
+Preconditioned gradient: damp the long-range part of `G` in real space, in the spirit of kinetic
+preconditioning (Payne et al., RMP 64, 1045 (1992)). Gradient components at a lattice vector R much
+longer than a Wannier function are the stiff ones. The filter is the Lorentzian
+f(R) = 1/(1 + |R|²/L²), where L² is ten times the mean spread `total_spread/nw`. f is even and positive,
+so `Gp` stays anti-Hermitian and Re⟨Gp, G⟩ > 0.
+
+`pc = (; kfrac, irvec, ndegen, Rcart)` describes the k-mesh and its Wigner–Seitz supercell.
+"""
+function _precond_filter(G::Array{ComplexF64,3}, pc::NamedTuple, total_spread::Float64, nw::Int)
+    nk = size(G, 3)
+    L2 = 10 * total_spread / nw
+    phase = [cispi(2 * dot(R, k)) for R in pc.irvec, k in pc.kfrac]       # e^{ik·R}, (R, k)
+    GR = reshape(G, :, nk) * phase'
+    for (iR, R) in enumerate(pc.Rcart)
+        GR[:, iR] .*= 1 / (nk * pc.ndegen[iR] * (1 + sum(abs2, R) / L2))
     end
-    return alphamin, falphamin, lquad
+    return reshape(GR * phase, size(G))
+end
+
+"""
+    _parabola_minimum(Ω0, slope, Ωt, step) -> Union{Float64,Nothing}
+
+Stationary point of the parabola with value `Ω0` and derivative `slope` at 0 and value `Ωt` at
+`step`. `nothing` if the curvature is lost in rounding or the point does not lie ahead.
+"""
+function _parabola_minimum(Ω0::Float64, slope::Float64, Ωt::Float64, step::Float64)
+    bend = Ωt - Ω0 - slope * step                 # curvature term × step²
+    abs(bend) <= 4 * eps(abs(Ω0)) && return nothing
+    s = -slope * step^2 / (2 * bend)
+    return s > 0 ? s : nothing
 end
 
 "Result of a wannierisation run."
@@ -172,8 +182,8 @@ end
 
 Minimise the Wannier spread starting from the Löwdin-projected gauge (isolated-bands case,
 num_bands == num_wann). `algorithm = :rcg` (default) uses Riemannian conjugate gradient with a
-true convergence criterion (`num_iter` is a maximum); `algorithm = :w90` reproduces the reference
-Wannier90 optimiser exactly (fixed `num_iter` sweeps unless `conv_window > 1`).
+true convergence criterion (`num_iter` is a maximum); `algorithm = :w90` follows the same iterates
+as `wannier90.x` to within rounding (fixed `num_iter` iterations unless `conv_window > 1`).
 """
 function wannierise(model::Model; algorithm::Symbol=:rcg,
                     num_iter::Int=default_num_iter(algorithm), sitesym=nothing, kwargs...)
@@ -199,9 +209,10 @@ post-disentanglement handoff. Ω_I is invariant under this step.
 - `:rcg` — Riemannian Polak–Ribière+ conjugate gradient on the product-of-unitaries manifold,
   parabolic-model line search with Armijo backtracking safeguard, convergence when |ΔΩ| stays
   below `conv_tol` (default 1e-10 Ų) for `conv_window` (default 3) iterations. Modern default.
-- `:w90` — the reference Wannier90 minimiser, reproduced exactly (Fletcher–Reeves CG, parabolic
-  line search, fixed sweep count with convergence checking off unless `conv_window > 1`). Use for
-  bit-faithful parity with `wannier90.x`.
+- `:w90` — Fletcher–Reeves CG with a parabolic line search and a fixed number of iterations
+  (convergence is only checked if `conv_window > 1`). Its iterates equal those of `wannier90.x` to
+  within rounding, not bit for bit. Use it to compare runs of the two programs.
+- `:gamma` — Jacobi rotations of a real gauge, for Γ-only calculations.
 """
 function localize(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::BVectors;
                   algorithm::Symbol=:rcg, kwargs...)
@@ -211,6 +222,18 @@ function localize(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::BVect
     error("unknown localisation algorithm $algorithm (expected :rcg, :w90 or :gamma)")
 end
 
+const FR_MAX_RATIO = 3.0          # restart when the gradient norm grows by more than this
+
+"Whether the last `window` changes in `trace` are all at most `tol` in magnitude."
+_settled(trace::Vector{Float64}, window::Int, tol::Float64) =
+    length(trace) > window &&
+    all(i -> abs(trace[i] - trace[i-1]) <= tol, lastindex(trace)-window+1:lastindex(trace))
+
+"""
+Nonlinear conjugate gradients (Fletcher & Reeves, Comput. J. 7, 149 (1964)) with one trial step and
+one parabolic step per iteration, without a check that Ω decreases. The iterates
+equal those of `wannier90.x` to within rounding.
+"""
 function _localize_w90(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::BVectors;
                   num_iter::Int=100, trial_step::Float64=2.0, num_cg_steps::Int=5,
                   conv_tol::Float64=CONV_TOL_DEFAULT, conv_window::Int=-1,
@@ -225,8 +248,8 @@ function _localize_w90(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
     nk = size(U0, 3)
     wbtot = sum(@view bv.wb[:, 1])
     # Stengel–Spaldin: swap in the single-point objective and its gradient; the optimiser
-    # (trial step + parabolic fit, FR-CG) is untouched, so the trajectory — and therefore the
-    # minimum basin — tracks the reference run.
+    # (trial step + parabolic fit, FR-CG) is the same. This surface has several minima, and the
+    # path decides which one is reached.
     _spread(M) = ss === nothing ? compute_spread(M, bv; guides=guides) : ss_spread(M, bv, ss)
     _grad(M, centres) = ss === nothing ? omega_gradient(M, bv, centres; guides=guides) :
                                          ss_gradient(M, bv, ss)
@@ -237,92 +260,48 @@ function _localize_w90(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
     omega_trace = Float64[sr.Ω]
     verbose && @info "iter 0" Ω=sr.Ω ΩI=sr.ΩI ΩOD=sr.ΩOD ΩD=sr.ΩD
 
-    # iteration-reused buffers: CG state, scaled generator, rotations, and the trial gauge
-    # (the line search would otherwise copy the full U/Mrot arrays afresh every trial)
-    cdqkeep = zeros(ComplexF64, nw, nw, nk)
-    cdq = zeros(ComplexF64, nw, nw, nk)
-    gen = zeros(ComplexF64, nw, nw, nk)
-    Rbuf = zeros(ComplexF64, nw, nw, nk)
-    Ut = similar(U)
-    Mt = similar(Mrot)
-    ncg = 0
-    gcnorm0 = 0.0
+    # Move along the current direction by `s` (in units of the generator d/4W).
+    gen = similar(U); rot = similar(U)
+    function advance!(d, s)
+        gen .= d .* (s / 4wbtot)
+        apply_rotation!(U, Mrot, kpb, expm_all!(rot, gen))
+        return _spread(Mrot)
+    end
+    inner(A, B) = real(dot(A, B))                 # Re Σ_k tr(A_k† B_k)
+
+    d = zeros(ComplexF64, size(U))
+    gp_prev = 0.0                                 # ⟨p, g⟩ of the previous iteration
+    nconj = 0                                     # conjugate iterations since the last restart
     converged = false
-    history = fill(Inf, max(conv_window, 0))
     iter = 0
-    while iter < num_iter
+    while iter < num_iter && !converged
         iter += 1
-        G = _grad(Mrot, sr.centres)
-        # Preconditioned CG: replace the steepest-descent gradient by the Lorentzian
-        # real-space-filtered gradient M⁻¹G (the FR direction and mixed inner product use it;
-        # the line-search slope keeps the TRUE gradient — see precond-cg.md).
-        Gpre = precond === nothing ? G : _precond_filter(G, precond, sr.Ω, nw)
+        g = _grad(Mrot, sr.centres)
+        p = precond === nothing ? g : _precond_filter(g, precond, sr.Ω, nw)
 
-        # Fletcher–Reeves conjugate-gradient coefficient.
-        gcnorm1 = precond === nothing ? sum(abs2, G) : real(dot(Gpre, G))
-        local gcfac
-        if iter == 1 || ncg >= num_cg_steps
-            gcfac = 0.0; ncg = 0
-        elseif gcnorm0 > eps(Float64)
-            gcfac = gcnorm1 / gcnorm0
-            if gcfac > 3.0
-                gcfac = 0.0; ncg = 0
-            else
-                ncg += 1
-            end
-        else
-            gcfac = 0.0; ncg = 0
+        # Fletcher–Reeves direction, restarted from p when conjugacy is worn out or meaningless.
+        gp = inner(p, g)
+        β = gp_prev > eps() ? gp / gp_prev : 0.0
+        (nconj >= num_cg_steps || β > FR_MAX_RATIO) && (β = 0.0)
+        nconj = β == 0 ? 0 : nconj + 1
+        d .= p .+ β .* d
+        gp_prev = gp
+        if inner(g, d) <= 0                       # not downhill: steepest descent, always downhill
+            d .= g
+            nconj = 0
         end
-        gcnorm0 = gcnorm1
 
-        # Steepest-descent component uses the (possibly filtered) gradient; the CG-memory term
-        # β·d_prev is untouched. The line-search slope doda0 always uses the TRUE gradient G.
-        cdq .= Gpre .+ gcfac .* cdqkeep
-        doda0 = -real(dot(G, cdq)) / (4.0 * wbtot)     # dot(a,b)=Σ conj(a)·b
-        if doda0 > 0.0
-            if ncg > 0
-                cdq .= G; ncg = 0; gcfac = 0.0
-                doda0 = -real(dot(G, cdq)) / (4.0 * wbtot)
-                if doda0 > 0.0
-                    cdq .*= -1; doda0 = -doda0
-                end
-            else
-                cdq .*= -1; doda0 = -doda0
-            end
-        end
-        copyto!(cdqkeep, cdq)
+        # Trial step, then on to the minimum of the parabola through it. Both moves share one
+        # generator, so they commute and the second only covers the remaining distance.
+        slope = -inner(g, d) / 4wbtot
+        Ω_old = sr.Ω
+        sr = advance!(d, trial_step)
+        s = _parabola_minimum(Ω_old, slope, sr.Ω, trial_step)
+        s === nothing || (sr = advance!(d, s - trial_step))
 
-        # Trial step, then parabolic optimal step.
-        gen .= cdq .* (trial_step / (4.0 * wbtot))
-        expm_all!(Rbuf, gen)
-        copyto!(Ut, U); copyto!(Mt, Mrot)
-        apply_rotation!(Ut, Mt, kpb, Rbuf)
-        srt = _spread(Mt)
-
-        alphamin, _, lquad = optimal_step(sr.Ω, srt.Ω, doda0, trial_step)
-
-        old_om = sr.Ω
-        if lquad
-            gen .= cdq .* (alphamin / (4.0 * wbtot))
-            expm_all!(Rbuf, gen)
-            apply_rotation!(U, Mrot, kpb, Rbuf)
-            sr = _spread(Mrot)
-        else
-            U, Ut = Ut, U            # swap buffer bindings: the trial state becomes current
-            Mrot, Mt = Mt, Mrot
-            sr = srt
-        end
         push!(omega_trace, sr.Ω)
-        verbose && @info "iter $iter" Ω=sr.Ω α=alphamin
-
-        if conv_window > 1
-            history = circshift(history, -1)
-            history[end] = sr.Ω - old_om
-            if all(h -> abs(h) <= conv_tol, history)
-                converged = true
-                break
-            end
-        end
+        verbose && @info "iter $iter" Ω=sr.Ω ΔΩ=sr.Ω-Ω_old step=something(s, trial_step)
+        converged = conv_window > 1 && _settled(omega_trace, conv_window, conv_tol)
     end
 
     # Stengel–Spaldin: report the standard MV decomposition at the converged gauge.
@@ -336,8 +315,8 @@ end
 # The localisation problem is optimisation over the product of unitary groups; anti-Hermitian
 # matrices are the Lie algebra (tangent space at identity), and U ← U·exp(s·X) moves along the
 # geodesic generated by X. `omega_gradient` returns the field G with dΩ/ds along exp(s·X/(4w_tot))
-# equal to −Re⟨G,X⟩/(4w_tot), i.e. +G is the steepest-descent generator (Wannier90's convention,
-# reused here so step scales are comparable across the two algorithms).
+# equal to −Re⟨G,X⟩/(4w_tot), i.e. +G is the steepest-descent generator. Steps s are measured in
+# the unit 1/(4w_tot) in both conjugate-gradient algorithms, so their scales are comparable.
 #
 # G carries a factor 1/N_k, so the optimal step s grows with the k-mesh (hundreds on a 6×6×6
 # mesh). Steps are therefore bounded by the rotation they produce, never by a fixed number: a
@@ -358,7 +337,7 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
                        slwf=nothing, sitesym=nothing,
                        ss=nothing)                      # num_cg_steps/guides/precond: :w90-only
     (guides === nothing && precond === nothing) ||
-        error("guiding_centres / precond require algorithm = :w90 (the reference path)")
+        error("guiding_centres / precond require algorithm = :w90")
     (ss === nothing || slwf === nothing) || error("use_ss_functional is incompatible with SLWF+C")
     kpb = bv.kpb
     wbtot = sum(@view bv.wb[:, 1])
@@ -468,10 +447,10 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
     end
 
     # Stengel–Spaldin: the objective drove the minimisation; report the standard MV
-    # decomposition at the converged gauge (the reference's Final State block).
+    # decomposition at the converged gauge for the final state.
     ss === nothing || (sr = compute_spread(Mrot, bv))
     return WannieriseResult(U, Mrot, sr, omega_trace, iter, converged)
 end
 
-# :rcg stops by itself, so its limit is a generous maximum; the reference path runs every sweep.
+# :rcg stops by itself, so its limit is a generous maximum; `:w90` runs all its iterations.
 default_num_iter(algorithm::Symbol) = algorithm === :rcg ? 1000 : 100

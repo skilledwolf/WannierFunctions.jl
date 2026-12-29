@@ -1,181 +1,202 @@
-# From-scratch k-mesh generation and the `.nnkp` file — the `-pp` (post-processing setup) mode
-# that lets a DFT interface (pw2wannier90, ...) know which overlaps and projections to compute.
-#
-# This is the *generation* side of the k-mesh: neighbour shells are searched from the lattice and
-# mp_grid alone (no .mmn needed), shells are selected to satisfy the B1 completeness relation, and
-# the per-k neighbour list is enumerated in the reference's exact deterministic order so the
-# resulting .nnkp matches `wannier90.x -pp` byte-for-byte (modulo the date header).
-# Port of kmesh.F90 (kmesh_get / kmesh_supercell_sort / kmesh_shell_automatic / kmesh_write).
+# The `-pp` mode: neighbour mesh, projections and the `.nnkp` file, from the `.win` alone.
 
 using LinearAlgebra
+using Printf
 using StaticArrays
 
-const NSUPCELL = 5              # kmesh.F90:68
-const EPS5, EPS6, EPS8 = 1e-5, 1e-6, 1e-8
+# ---------------------------------------------------------------------------
+# Neighbour mesh: shells of b-vectors whose weights satisfy Σ_b w_b b_α b_β = δ_αβ (Marzari,
+# Vanderbilt, PRB 56, 12847 (1997), Appendix B; Mostofi et al., Comput. Phys. Commun. 178, 685
+# (2008)), and the neighbours k + b = k_j + G of every k-point.
+#
+# Vectors between points of the N1×N2×N3 mesh are integer triples n, b = Σ_i (n_i/N_i) b_i. All
+# matching is done on these integers, so the digits to which the k-points are written do not matter.
+# ---------------------------------------------------------------------------
 
-"""
-    supercell_cells(B) -> Vector{NTuple{3,Int}}
-
-The (2·NSUPCELL+1)³ reciprocal-superlattice cells, ordered exactly as the reference: (0,0,0)
-first, then ascending by |l·b₁+m·b₂+n·b₃|, ties resolved by the reference's extract-max /
-lowest-index rule (kmesh_supercell_sort + internal_maxloc).
-"""
-function supercell_cells(lattice::Lattice)
-    n = (2 * NSUPCELL + 1)^3
-    cells = Vector{NTuple{3,Int}}(undef, n)
-    dist = Vector{Float64}(undef, n)
-    cells[1] = (0, 0, 0); dist[1] = 0.0
-    c = 1
-    for l in -NSUPCELL:NSUPCELL, m in -NSUPCELL:NSUPCELL, nn in -NSUPCELL:NSUPCELL
-        (l == 0 && m == 0 && nn == 0) && continue
-        c += 1
-        cells[c] = (l, m, nn)
-        dist[c] = norm(lattice.B * SVector{3,Float64}(l, m, nn))
-    end
-    # Literal port of the extraction sort: repeatedly take the max (lowest index among eps8
-    # ties) and place it at the end. Within a tie group this reverses enumeration order.
-    d = copy(dist)
-    out = Vector{NTuple{3,Int}}(undef, n)
-    for pos in n:-1:1
-        mx = maximum(d)
-        idx = findfirst(x -> abs(x - mx) < EPS8, d)::Int
-        out[pos] = cells[idx]
-        d[idx] = -1.0
-    end
-    return out
+"Vectors of equal length between mesh points, in steps of the mesh."
+struct Shell
+    radius::Float64                          # Å⁻¹
+    steps::Vector{SVector{3,Int}}
 end
 
-"""
-    shell_distances(kcart, lattice, cells; search_shells, tol) -> (dnn, multi)
+"Cartesian vectors (columns, Å⁻¹) of one step along each direction of the mesh."
+_mesh_steps(lattice::Lattice, mp_grid) = lattice.B * Diagonal(1 ./ SVector{3,Float64}(mp_grid))
 
-Distances of the first `search_shells` neighbour shells of k-point 1 (over all k+G images) and
-their multiplicities. Port of kmesh.F90:172-199.
-"""
-function shell_distances(kcart::Vector{SVector{3,Float64}}, lattice::Lattice,
-                        cells::Vector{NTuple{3,Int}}; search_shells::Int, tol::Float64)
-    dnn = Float64[]; multi = Int[]
-    dnn0 = 0.0
-    for _ in 1:search_shells
-        dnn1 = Inf; counter = 0
-        for k2 in kcart, cell in cells
-            v = k2 + lattice.B * SVector{3,Float64}(cell...)
-            d = norm(kcart[1] - v)
-            if d > tol && d > dnn0 + tol
-                if d < dnn1 - tol
-                    dnn1 = d; counter = 0
-                end
-                (dnn1 - tol < d < dnn1 + tol) && (counter += 1)
+"The `count` innermost shells; a shell holds the radii within `tol` (Å⁻¹) of its first one."
+function mesh_shells(lattice::Lattice, mp_grid::NTuple{3,Int}, count::Int, tol::Float64)
+    S = _mesh_steps(lattice, mp_grid)
+    Sinv = inv(S)
+    # Start from a sphere that holds a dozen mesh points per shell; grow it if that is too few.
+    rmax = cbrt(12count * abs(det(S)))
+    while true
+        reach = Tuple(floor(Int, rmax * norm(Sinv[i, :])) for i in 1:3)   # |n_i| within rmax
+        steps = [SVector(n) for n in Iterators.product((-r:r for r in reach)...) if any(!=(0), n)]
+        sphere = sort!([(norm(S * n), n) for n in steps]; by=first)
+        shells = Shell[]
+        for (r, n) in sphere
+            r <= rmax || break
+            if isempty(shells) || r > shells[end].radius + tol
+                push!(shells, Shell(r, SVector{3,Int}[]))
             end
+            push!(shells[end].steps, n)
         end
-        isfinite(dnn1) || break
-        push!(dnn, dnn1); push!(multi, counter)
-        dnn0 = dnn1
+        filter!(s -> s.radius + tol <= rmax, shells)      # the sphere may cut the last one
+        length(shells) >= count && return shells[1:count]
+        rmax *= 1.5
     end
-    return dnn, multi
 end
 
-"b-vectors of one shell around k-point 1, in reference discovery order (kmesh_get_bvectors)."
-function shell_bvectors(kcart, lattice, cells, shell_dist, mult; tol)
-    bs = SVector{3,Float64}[]
-    for cell in cells
-        v2 = lattice.B * SVector{3,Float64}(cell...)
-        for k2 in kcart
-            v = v2 + k2
-            d = norm(kcart[1] - v)
-            (shell_dist - tol <= d <= shell_dist + tol) && push!(bs, v - kcart[1])
-            length(bs) == mult && return bs
-        end
+# Tensors of unit norm are independent if their smallest singular value exceeds this, and directions
+# differ if the sine of their angle does.
+const SHELL_INDEPENDENCE = 1e-4
+
+"""
+    select_shells(shells, S, tol) -> (chosen, weights)
+
+Shells, from the innermost outwards, that satisfy the completeness relation (B1) of MV97, and
+their weights (Å²). `S` holds the mesh steps. Two kinds of shell are passed over:
+
+- one with a vector parallel to a chosen one. It would measure the same derivative with a longer
+  step, and could take the weight from the nearer neighbours;
+- one whose tensor `Σ_b b_α b_β` is linearly dependent on those of the chosen shells.
+"""
+function select_shells(shells::Vector{Shell}, S, tol::Float64)
+    identity6 = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+    chosen = Int[]
+    directions = SVector{3,Float64}[]
+    sizes = Float64[]
+    tensors = zeros(6, 0)                                 # one column per chosen shell, normalised
+    for (i, shell) in enumerate(shells)
+        bs = [S * n for n in shell.steps]
+        units = normalize.(bs)
+        any(norm(cross(u, v)) < SHELL_INDEPENDENCE for u in units, v in directions) && continue
+        column = sum(_symmetric_components, bs)
+        F = svd(hcat(tensors, normalize(column)))
+        minimum(F.S) < SHELL_INDEPENDENCE && continue
+        push!(chosen, i)
+        append!(directions, units)
+        push!(sizes, norm(column))
+        tensors = hcat(tensors, normalize(column))
+        x = F.V * ((F.U' * identity6) ./ F.S)             # least squares
+        all(abs.(tensors * x - identity6) .< tol) && return chosen, x ./ sizes
     end
-    length(bs) == mult || error("shell_bvectors: found $(length(bs)) of $mult b-vectors")
-    return bs
+    error("k-mesh: no weights satisfy the completeness relation (B1) with the first " *
+          "$(length(shells)) shells; check the k-points, or raise search_shells or kmesh_tol")
+end
+
+"The components xx, yy, zz, xy, xz, yz of `b bᵀ`."
+_symmetric_components(b) =
+    SVector(b[1]^2, b[2]^2, b[3]^2, b[1] * b[2], b[1] * b[3], b[2] * b[3])
+
+"The k-points as integer positions on their mesh, counted from the first one."
+struct MeshIndex
+    N::SVector{3,Int}
+    position::Vector{SVector{3,Int}}
+    table::Array{Int,3}                      # k-point at each position modulo N, plus one
+end
+
+function MeshIndex(kfrac::Vector{SVector{3,Float64}}, mp_grid::NTuple{3,Int})
+    N = SVector(mp_grid)
+    position = map(kfrac) do k
+        x = (k - kfrac[1]) .* N
+        n = round.(Int, x)
+        # A twentieth of a step leaves room for k-points written with few digits.
+        maximum(abs, x - n) < 0.05 ||
+            error("k-mesh: k-point $(Tuple(k)) is not on the regular mesh mp_grid = $mp_grid")
+        n
+    end
+    table = zeros(Int, mp_grid)
+    for (j, n) in enumerate(position)
+        table[(mod.(n, N) .+ 1)...] = j
+    end
+    length(kfrac) == prod(N) && all(>(0), table) ||
+        error("k-mesh: the $(length(kfrac)) k-points do not fill the mesh mp_grid = $mp_grid")
+    return MeshIndex(N, position, table)
+end
+
+"A neighbour of some k-point: k-point `j` shifted by the reciprocal lattice vector `G`."
+struct Neighbour
+    j::Int
+    G::SVector{3,Int}
+end
+
+"The neighbour of k-point `k` at `step` mesh steps."
+function _neighbour(mesh::MeshIndex, k::Int, step::SVector{3,Int})
+    n = mesh.position[k] + step
+    j = mesh.table[(mod.(n, mesh.N) .+ 1)...]
+    return Neighbour(j, (n - mesh.position[j]) .÷ mesh.N)     # an exact division
+end
+
+"Rank of |G| for each vector in `Gs`; lengths within 1e-8 Å⁻¹ share a rank."
+function _length_ranks(Gs, B)
+    ranks = Dict{SVector{3,Int},Int}()
+    rank, level = 0, -Inf
+    for (len, G) in sort!([(norm(B * G), G) for G in unique(Gs)]; by=first)
+        if len - level > 1e-8
+            rank, level = rank + 1, len
+        end
+        ranks[G] = rank
+    end
+    return ranks
 end
 
 """
-    select_shells(kcart, lattice, cells, dnn, multi; kmesh_tol) -> (shell_list, weights)
+    mesh_neighbours(kfrac, lattice, mp_grid; tol=1e-6, search_shells=36, order=1,
+                    gamma_only=false) -> (kpb, gpb, info)
 
-Automatic shell selection satisfying the B1 relation (kmesh_shell_automatic): add shells in
-distance order, skipping shells parallel to accepted ones (|cosine| within 1e-6 of 1) and
-rejecting additions that make the design matrix singular (singular value < 1e-5), until
-Σ_s w_s Σ_b b⊗b = 1 holds within `kmesh_tol`.
+Neighbours of every k-point for the finite differences: `k + b = kfrac[kpb[n, k]] + gpb[:, n, k]`,
+as in [`BVectors`](@ref). Shells within `tol` (Å⁻¹) of each other are one, and at most
+`search_shells` shells are tried.
+
+The order is that of the `.nnkp` and `.mmn` files of wannier90.x and pw2wannier90.x: by shell,
+|G|, G in descending lexicographic order, k-point index. `order` > 1 (`higher_order_n`) appends the
+neighbours at 2b, …, `order`·b, one block per multiple in the order of the first. `gamma_only`
+keeps the first vector of each pair ±b, since M(−b) = M(b)† at Γ.
+
+`info` describes the first-order shells: `shells` (positions in the list of all shells by
+radius), `weights` (Å²), radii `dnn` (Å⁻¹) and multiplicities `multi`. `info.nntot` is the total
+number of neighbours per k-point.
 """
-function select_shells(kcart, lattice, cells, dnn::Vector{Float64}, multi::Vector{Int};
-                      kmesh_tol::Float64)
-    target = [1.0, 0.0, 1.0, 0.0, 0.0, 1.0]            # (xx,xy,yy,xz,yz,zz)
-    shell_list = Int[]
-    bvecs = Vector{Vector{SVector{3,Float64}}}()        # accepted shells' b-vectors
-    weights = Float64[]
-    for shell in 1:length(dnn)
-        bnew = shell_bvectors(kcart, lattice, cells, dnn[shell], multi[shell]; tol=kmesh_tol)
-        # parallel-shell rejection
-        lpar = false
-        for bn in bnew, bset in bvecs, b in bset
-            cosang = dot(bn, b) / (norm(bn) * norm(b))
-            abs(abs(cosang) - 1.0) < EPS6 && (lpar = true)
-        end
-        lpar && continue
-        push!(shell_list, shell); push!(bvecs, bnew)
-        # design matrix rows (xx,xy,yy,xz,yz,zz) per accepted shell
-        A = zeros(6, length(shell_list))
-        for (s, bset) in enumerate(bvecs), b in bset
-            A[1, s] += b[1]^2;    A[2, s] += b[1] * b[2]; A[3, s] += b[2]^2
-            A[4, s] += b[1] * b[3]; A[5, s] += b[2] * b[3]; A[6, s] += b[3]^2
-        end
-        F = svd(A)
-        if any(s -> abs(s) < EPS5, F.S)
-            length(shell_list) == 1 &&
-                error("select_shells: singular design matrix on the first shell")
-            pop!(shell_list); pop!(bvecs)               # reject this shell, try the next
-            continue
-        end
-        w = F.V * (Diagonal(1.0 ./ F.S) * (F.U' * target))
-        if maximum(abs.(A * w - target)) < kmesh_tol    # B1 satisfied
-            weights = w
-            break
-        end
-    end
-    isempty(weights) && error("select_shells: B1 completeness not satisfied within the searched shells")
-    return shell_list, weights
+function mesh_neighbours(kfrac::Vector{SVector{3,Float64}}, lattice::Lattice,
+                         mp_grid::NTuple{3,Int}; tol::Float64=KMESH_TOL_DEFAULT,
+                         search_shells::Int=36, order::Int=1, gamma_only::Bool=false)
+    mesh = MeshIndex(kfrac, mp_grid)
+    all_shells = mesh_shells(lattice, mp_grid, search_shells, tol)
+    chosen, weights = select_shells(all_shells, _mesh_steps(lattice, mp_grid), tol)
+    shells = all_shells[chosen]
+
+    steps = _ordered_steps(mesh, shells, lattice)
+    gamma_only && (steps = _keep_half(steps, order))
+    neighbours = [_neighbour(mesh, k, m * steps[n, k])
+                  for n in axes(steps, 1), m in 1:order, k in axes(steps, 2)]
+    neighbours = reshape(neighbours, :, length(kfrac))
+    kpb = [nb.j for nb in neighbours]
+    gpb = [neighbours[n, k].G[i] for i in 1:3, n in axes(neighbours, 1), k in axes(neighbours, 2)]
+    return kpb, gpb, (; shells=chosen, weights, nntot=size(kpb, 1),
+                      dnn=[s.radius for s in shells], multi=[length(s.steps) for s in shells])
 end
 
-"""
-    build_nnlist(kfrac, lattice, cells, dnn, shell_list, multi; tol)
-        -> (nnlist, nncell, nntot)
-
-Per-k neighbour list in the reference's exact deterministic order (shell-major, then
-distance-sorted supercell cells, then k₂ ascending; early exit per filled shell).
-Port of kmesh.F90:423-450. `nnlist[k, nn]` is the neighbour k-index, `nncell[:, k, nn]` the
-reciprocal-lattice fold G.
-"""
-function build_nnlist(kfrac::Vector{SVector{3,Float64}}, lattice::Lattice,
-                     cells::Vector{NTuple{3,Int}}, dnn::Vector{Float64},
-                     shell_list::Vector{Int}, multi::Vector{Int}; tol::Float64)
-    kcart = [lattice.B * k for k in kfrac]
-    nk = length(kfrac)
-    nntot = sum(multi[s] for s in shell_list)
-    nnlist = zeros(Int, nk, nntot)
-    nncell = zeros(Int, 3, nk, nntot)
-    for k in 1:nk
-        nnx = 0
-        for s in shell_list
-            found = 0
-            for cell in cells
-                v2 = lattice.B * SVector{3,Float64}(cell...)
-                for k2 in 1:nk
-                    v = v2 + kcart[k2]
-                    d = norm(kcart[k] - v)
-                    if dnn[s] - tol <= d <= dnn[s] + tol
-                        nnx += 1; found += 1
-                        nnlist[k, nnx] = k2
-                        nncell[:, k, nnx] .= cell
-                    end
-                    found == multi[s] && break
-                end
-                found == multi[s] && break
-            end
-            found == multi[s] || error("build_nnlist: k=$k shell=$s found $found of $(multi[s])")
-        end
+"The mesh steps `[n, k]` to the first-order neighbours of each k-point, in file order."
+function _ordered_steps(mesh::MeshIndex, shells::Vector{Shell}, lattice::Lattice)
+    steps = [(s, n) for (s, shell) in enumerate(shells) for n in shell.steps]
+    neighbours = [_neighbour(mesh, k, n) for (_, n) in steps, k in eachindex(mesh.position)]
+    ranks = _length_ranks((nb.G for nb in neighbours), lattice.B)
+    ordered = Matrix{SVector{3,Int}}(undef, size(neighbours))
+    for k in axes(neighbours, 2)
+        key(i) = (nb = neighbours[i, k]; (steps[i][1], ranks[nb.G], Tuple(-nb.G), nb.j))
+        ordered[:, k] = last.(steps[sort(eachindex(steps); by=key)])
     end
-    return nnlist, nncell, nntot
+    return ordered
+end
+
+"At Γ alone, keep the first of each pair ±b."
+function _keep_half(steps::Matrix{SVector{3,Int}}, order::Int)
+    size(steps, 2) == 1 || error("gamma_only requires a single k-point")
+    order == 1 || error("gamma_only does not support higher_order_n > 1")
+    list = vec(steps)
+    partner = [findfirst(==(-b), list) for b in list]
+    any(isnothing, partner) && error("gamma_only: the neighbours do not come in pairs ±b")
+    return steps[partner .> eachindex(list), :]
 end
 
 # ---------------------------------------------------------------------------
@@ -200,16 +221,55 @@ end
 Projection(site, l, mr, radial, z, x, zona) =
     Projection(site, l, mr, radial, z, x, zona, 0, SVector(0.0, 0.0, 1.0))
 
-# orbital label → (l, [mr...]); bare "p"/"d"/"f" expand to all mr. Wannier90 user-guide table 3.1.
-const ORBITALS = Dict{String,Tuple{Int,Vector{Int}}}(
-    "s" => (0, [1]),
-    "p" => (1, [1, 2, 3]), "pz" => (1, [1]), "px" => (1, [2]), "py" => (1, [3]),
-    "d" => (2, [1, 2, 3, 4, 5]), "dz2" => (2, [1]), "dxz" => (2, [2]), "dyz" => (2, [3]),
-    "dx2-y2" => (2, [4]), "dxy" => (2, [5]),
-    "f" => (3, [1, 2, 3, 4, 5, 6, 7]),
-    "sp" => (-1, [1, 2]), "sp2" => (-2, [1, 2, 3]), "sp3" => (-3, [1, 2, 3, 4]),
-    "sp3d" => (-4, [1, 2, 3, 4, 5]), "sp3d2" => (-5, [1, 2, 3, 4, 5, 6]),
+# Names of the angular functions of each l (l < 0: hybrids), in the order of `mr`: Wannier90 user
+# guide, "Projections".
+const ORBITAL_NAMES = Dict{Int,Vector{String}}(
+    0 => ["s"],
+    1 => ["pz", "px", "py"],
+    2 => ["dz2", "dxz", "dyz", "dx2-y2", "dxy"],
+    3 => ["fz3", "fxz2", "fyz2", "fz(x2-y2)", "fxyz", "fx(x2-3y2)", "fy(3x2-y2)"],
+    -1 => ["sp-1", "sp-2"],
+    -2 => ["sp2-1", "sp2-2", "sp2-3"],
+    -3 => ["sp3-1", "sp3-2", "sp3-3", "sp3-4"],
+    -4 => ["sp3d-1", "sp3d-2", "sp3d-3", "sp3d-4", "sp3d-5"],
+    -5 => ["sp3d2-1", "sp3d2-2", "sp3d2-3", "sp3d2-4", "sp3d2-5", "sp3d2-6"],
 )
+const ORBITAL_SETS = Dict("s" => 0, "p" => 1, "d" => 2, "f" => 3, "sp" => -1, "sp2" => -2,
+                          "sp3" => -3, "sp3d" => -4, "sp3d2" => -5)
+
+# label → (l, [mr...]); the name of a set stands for all its functions.
+const ORBITALS = merge(
+    Dict(name => (l, [mr]) for (l, names) in ORBITAL_NAMES for (mr, name) in enumerate(names)),
+    Dict(set => (l, collect(eachindex(ORBITAL_NAMES[l]))) for (set, l) in ORBITAL_SETS))
+
+"""
+Angular functions `(l, [mr...])` in the orbital part of a projection line. States are separated
+by `;` and names also by `,`; numbers are given as `l=2`, `l=2,mr=1` or `l=2,mr=1,4`. The result is
+sorted by l, as in the `.nnkp` files of wannier90.x ("Pt: d;s;p" gives s, p, d).
+"""
+function _parse_orbitals(spec::AbstractString)
+    orbitals = Tuple{Int,Vector{Int}}[]
+    for state in split(replace(lowercase(spec), r"\s" => ""), ';')
+        numbers = match(r"^l=([+-]?\d+)(?:,mr=(\d+(?:,\d+)*))?$", state)
+        if numbers === nothing
+            for name in split(state, ',')
+                haskey(ORBITALS, name) || error("projections: unknown orbital `$name` in `$spec` " *
+                    "(supported: l=…[,mr=…], $(join(sort(collect(keys(ORBITALS))), ", ")))")
+                push!(orbitals, ORBITALS[name])
+            end
+        else
+            l = parse(Int, numbers[1])
+            names = get(ORBITAL_NAMES, l, nothing)
+            names === nothing && error("projections: l = $l is not in -5:3")
+            mrs = numbers[2] === nothing ? collect(eachindex(names)) :
+                  parse.(Int, split(numbers[2], ','))
+            issubset(mrs, eachindex(names)) ||
+                error("projections: mr must be in 1:$(length(names)) for l = $l, got `$state`")
+            push!(orbitals, (l, mrs))
+        end
+    end
+    return sort!(orbitals; by=first)
+end
 
 "Parse the atoms_frac / atoms_cart block into (species, fractional site) pairs."
 function parse_atoms(win::WinInput)
@@ -242,16 +302,22 @@ end
     parse_projections(win) -> Vector{Projection}
 
 Parse the `projections` block: `Species:orb[;orb2...]`, `f=x,y,z:orb`, or `c=x,y,z:orb` sites
+(Å, or Bohr after a line `bohr`), with orbitals by name or as `l=2,mr=1,4`
 (a species expands to every atom of that species, in atoms-block order). Default z-axis (0,0,1),
-x-axis (1,0,0), zona 1.0, radial 1 — the reference defaults.
+x-axis (1,0,0), zona 1.0, radial 1, the user-guide defaults.
 """
 function parse_projections(win::WinInput; spinors::Bool=_getbool(win.raw, "spinors", false))
     haskey(win.blocks, "projections") || return Projection[]
     atoms = parse_atoms(win)
     projs = Projection[]
+    scale = 1.0
     for ln in win.blocks["projections"]
         lc = strip(ln)
-        (isempty(lc) || lowercase(lc) in ("random", "bohr", "ang")) && continue
+        (isempty(lc) || lowercase(lc) in ("random", "ang")) && continue
+        if lowercase(lc) == "bohr"           # unit of the `c=` sites below
+            scale = BOHR
+            continue
+        end
         parts = split(lc, ':')
         length(parts) >= 2 || error("projections: cannot parse line `$ln`")
         sitespec = strip(parts[1])
@@ -263,7 +329,7 @@ function parse_projections(win::WinInput; spinors::Bool=_getbool(win.raw, "spino
         if startswith(low, "f=")
             push!(sites, SVector{3,Float64}(parse_f64.(split(sitespec[3:end], ','))...))
         elseif startswith(low, "c=")
-            cart = SVector{3,Float64}(parse_f64.(split(sitespec[3:end], ','))...)
+            cart = scale * SVector{3,Float64}(parse_f64.(split(sitespec[3:end], ','))...)
             push!(sites, inv(win.unit_cell) * cart)
         else
             for (sp, frac) in atoms
@@ -272,20 +338,10 @@ function parse_projections(win::WinInput; spinors::Bool=_getbool(win.raw, "spino
             isempty(sites) && error("projections: no atoms of species `$sitespec` " *
                                     "(have: $(unique(first.(atoms))))")
         end
-        # resolve orbitals (';'- or ','-separated, as the reference accepts both:
-        # "O:s,p" ≡ "O:s;p"). The reference emits a line's orbitals in ascending-l order
-        # regardless of spec order ("Pt: d;s;p" → s, p, d).
-        orbs = Tuple{Int,Vector{Int}}[]
-        for orb in split(orbspec, [';', ','])
-            key = lowercase(strip(orb))
-            haskey(ORBITALS, key) || error("projections: unknown orbital `$orb` " *
-                                           "(supported: $(join(sort(collect(keys(ORBITALS))), ", ")))")
-            push!(orbs, ORBITALS[key])
-        end
-        sort!(orbs; by=first)
+        orbs = _parse_orbitals(orbspec)
         for site in sites, (l, mrs) in orbs, mr in mrs
             if spinors
-                for spin in (1, -1)     # up/down interleaved, as the reference writes them
+                for spin in (1, -1)     # up/down interleaved, as in the .nnkp of wannier90.x
                     push!(projs, Projection(site, l, mr, 1, SVector(0.0, 0.0, 1.0),
                                             SVector(1.0, 0.0, 0.0), 1.0, spin,
                                             SVector(0.0, 0.0, 1.0)))
@@ -300,7 +356,7 @@ function parse_projections(win::WinInput; spinors::Bool=_getbool(win.raw, "spino
 end
 
 # ---------------------------------------------------------------------------
-# .nnkp writer (kmesh_write, kmesh.F90:962-1128) — exact Fortran formats.
+# The file
 # ---------------------------------------------------------------------------
 
 _f(x, w, d) = lpad(@sprintf("%.*f", d, x), w)
@@ -308,7 +364,7 @@ _f(x, w, d) = lpad(@sprintf("%.*f", d, x), w)
 """
     write_nnkp(path, lattice, kfrac, projs, nnlist, nncell; exclude_bands=Int[], calc_only_A=false)
 
-Write a `.nnkp` file in the reference format (drop-in for `wannier90.x -pp` output).
+Write a `.nnkp` file in the format of `wannier90.x -pp`.
 """
 function write_nnkp(path::AbstractString, lattice::Lattice, kfrac::Vector{SVector{3,Float64}},
                    projs::Vector{Projection}, nnlist::Matrix{Int}, nncell::Array{Int,3};
@@ -386,62 +442,19 @@ function parse_exclude_bands(win::WinInput)
 end
 
 """
-    write_nnkp(seedname_or_win; out=...) — the `-pp` mode
+    generate_nnkp(seedname; out=seedname * ".nnkp") -> (out, info)
 
-Generate the k-mesh from `seedname.win` alone (shell search + B1 weights + neighbour list, no
-`.mmn` required) and write `seedname.nnkp` for the DFT interface. Returns the output path.
+The `-pp` mode: choose the b-vectors for the mesh in `seedname.win` (no `.mmn` required) and write
+the `.nnkp` file for the DFT interface. `info` is that of [`mesh_neighbours`](@ref).
 """
 function generate_nnkp(seedname::AbstractString; out::AbstractString=seedname * ".nnkp")
     win = read_win(seedname * ".win")
     lattice = Lattice(win.unit_cell)
-    cells = supercell_cells(lattice)
-    kcart = [lattice.B * k for k in win.kpoints]
-    dnn, multi = shell_distances(kcart, lattice, cells;
-                                 search_shells=win.search_shells, tol=win.kmesh_tol)
-    shell_list, weights = select_shells(kcart, lattice, cells, dnn, multi; kmesh_tol=win.kmesh_tol)
-    nnlist, nncell, nntot = build_nnlist(win.kpoints, lattice, cells, dnn, shell_list, multi;
-                                         tol=win.kmesh_tol)
-    horder = _getint(win.raw, "higher_order_n", 1)
-    if horder > 1
-        # Higher-order finite differences (Lihm): append the 2b … Nb multiples of every
-        # first-order b, in the reference's canonical order [block1, 2·block1, …]. Each
-        # multiple is located by exact match of k + m·b folded into the mesh (kmesh.F90:491).
-        win.gamma_only && error("higher_order_n with gamma_only is not supported")
-        nk = length(win.kpoints)
-        nnlist2 = zeros(Int, nk, nntot * horder)
-        nncell2 = zeros(Int, 3, nk, nntot * horder)
-        nnlist2[:, 1:nntot] = nnlist
-        nncell2[:, :, 1:nntot] = nncell
-        for k in 1:nk, m in 2:horder, nn in 1:nntot
-            bfrac = m .* (win.kpoints[nnlist[k, nn]] +
-                          SVector{3,Float64}(nncell[:, k, nn]...) - win.kpoints[k])
-            lmn = floor.(Int, win.kpoints[k] + bfrac .+ 1e-6)
-            tgt = win.kpoints[k] + bfrac - lmn
-            k2 = findfirst(kf -> norm(kf - tgt) < win.kmesh_tol, win.kpoints)
-            k2 === nothing && error("generate_nnkp: could not find k+$(m)b neighbour on the mesh")
-            nnx = (m - 1) * nntot + nn
-            nnlist2[k, nnx] = k2
-            nncell2[:, k, nnx] .= lmn
-        end
-        nnlist, nncell, nntot = nnlist2, nncell2, nntot * horder
-    end
-    if win.gamma_only
-        # Keep the first of each ±b pair, in discovery order (kmesh.F90:833-861); the DFT
-        # interface then computes overlaps for half the b-vectors only.
-        length(win.kpoints) == 1 || error("gamma_only requires a single k-point")
-        bcart(nn) = lattice.B * (win.kpoints[nnlist[1, nn]] +
-                                 SVector{3,Float64}(nncell[:, 1, nn]...) - win.kpoints[1])
-        keep = Int[]
-        for nn in 1:nntot
-            any(k -> norm(bcart(k) + bcart(nn)) < 1e-8, keep) || push!(keep, nn)
-        end
-        length(keep) == nntot ÷ 2 || error("gamma_only: could not pair b-vectors")
-        nnlist = nnlist[:, keep]
-        nncell = nncell[:, :, keep]
-        nntot = length(keep)
-    end
-    projs = parse_projections(win)
-    excl = parse_exclude_bands(win)
-    write_nnkp(out, lattice, win.kpoints, projs, nnlist, nncell; exclude_bands=excl)
-    return out, (; shells=shell_list, weights, nntot, dnn=dnn[shell_list], multi=multi[shell_list])
+    kpb, gpb, info = mesh_neighbours(win.kpoints, lattice, win.mp_grid; tol=win.kmesh_tol,
+                                     search_shells=win.search_shells,
+                                     order=_getint(win.raw, "higher_order_n", 1),
+                                     gamma_only=win.gamma_only)
+    write_nnkp(out, lattice, win.kpoints, parse_projections(win), permutedims(kpb),
+               permutedims(gpb, (1, 3, 2)); exclude_bands=parse_exclude_bands(win))
+    return out, info
 end

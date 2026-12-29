@@ -1,522 +1,248 @@
-# tetrahedron_kernels.jl
+# Building blocks of the analytic tetrahedron method: integrals of F(k) g(Δ(k)) over a
+# tetrahedron on which F and Δ are linear, for the singular kernels g of a response function.
 #
-# Faithful Julia port of the pure-numerical tetrahedron-integration functions from
-# Wannier90's postw90/tetrahedron.F90, on stack-allocated StaticArrays: every length-3/4
-# vector and 3×3 matrix is an SVector/MVector/SMatrix, so the kernels are allocation-free —
-# they sit inside an O(mesh³ · nw² · 6 · nscan) loop where per-call heap allocation dominated
-# the wall clock of `shc_tetra`.
-#
-# Reference: Minsu Ghim and Cheol-Hwan Park, PRB 106, 075126.
-#            Kawamura correction, PRB 89, 094515.
-#
-# The math is kept line-for-line against the Fortran source (a(i) -> a[i], t(i,k) -> t[i,k]);
-# only the container types differ from the original verbatim port.
-#
-# No `module` wrapper — bare functions intended to be `include`d.
+#  * Corner weights. For linear Δ with corner values Δ₁…Δ₄ the Hermite–Genocchi formula turns
+#    the volume integral into a divided difference,
+#        ∫_T F g(Δ) d³k = |det t| Σ_i F_i G[Δ₁, Δ₂, Δ₃, Δ₄, Δ_i],    G⁗ = g,
+#    (t = edge vectors; the node of corner i is repeated). No gradient of Δ is needed.
+#  * Divided differences are evaluated without loss of accuracy for close or equal nodes: a
+#    group of nodes that is tight compared with its distance from the singular point of G is
+#    summed as a Taylor series in the node spread, everything else by the usual recursion.
+#  * Higher-order correction of Kawamura, Gohda and Tsuneyuki, PRB 89, 094515 (2014): the
+#    corner values are replaced by those of the linear function closest (least squares over the
+#    tetrahedron) to the cubic interpolant through 20 mesh points.
+#  * Cut of a tetrahedron at a constant-energy plane (Blöchl, Jepsen and Andersen, PRB 49,
+#    16223 (1994)), returned as barycentric corner matrices so that cuts can be chained.
 
 using LinearAlgebra
 using StaticArrays
 
-# ---------------------------------------------------------------------------
-# tetrahedron_P_matrix_init  ->  tet_p_matrix() :: SMatrix{4,20}
-# The Kawamura P-matrix: literal integer entries divided by 1260.0.
-# ---------------------------------------------------------------------------
-function tet_p_matrix()::SMatrix{4,20,Float64,80}
-    P = Matrix{Float64}(undef, 4, 20)
-    # correction, Kawamura PRB 89 094515
-    P[1, 1:4] = Float64[1440, 0, 30, 0]
-    P[2, 1:4] = Float64[0, 1440, 0, 30]
-    P[3, 1:4] = Float64[30, 0, 1440, 0]
-    P[4, 1:4] = Float64[0, 30, 0, 1440]
-    #
-    P[1, 5:8] = Float64[-38, 7, 17, -28]
-    P[2, 5:8] = Float64[-28, -38, 7, 17]
-    P[3, 5:8] = Float64[17, -28, -38, 7]
-    P[4, 5:8] = Float64[7, 17, -28, -38]
-    #
-    P[1, 9:12] = Float64[-56, 9, -46, 9]
-    P[2, 9:12] = Float64[9, -56, 9, -46]
-    P[3, 9:12] = Float64[-46, 9, -56, 9]
-    P[4, 9:12] = Float64[9, -46, 9, -56]
-    #
-    P[1, 13:16] = Float64[-38, -28, 17, 7]
-    P[2, 13:16] = Float64[7, -38, -28, 17]
-    P[3, 13:16] = Float64[17, 7, -38, -28]
-    P[4, 13:16] = Float64[-28, 17, 7, -38]
-    #
-    P[1, 17:20] = Float64[-18, -18, 12, -18]
-    P[2, 17:20] = Float64[-18, -18, -18, 12]
-    P[3, 17:20] = Float64[12, -18, -18, -18]
-    P[4, 17:20] = Float64[-18, 12, -18, -18]
-    # sum rule of the Kawamura stencil: each corner's weights add to 1
-    @assert all(isapprox(sum(P[i, :]), 1260.0) for i in 1:4) "P-matrix transcription error"
-    return SMatrix{4,20,Float64,80}(P ./ 1260.0)
+# ---------------------------------------------------------------------------------------------
+# Kernels: g(x) and the Taylor coefficients G⁽ⁿ⁾(c)/n! of a fourth antiderivative G
+# ---------------------------------------------------------------------------------------------
+
+abstract type TetraKernel end
+"g(x) = 1 (volume; test case), G = x⁴/24."
+struct UnitKernel <: TetraKernel end
+"g(x) = δ(x), G = max(x, 0)³/6."
+struct DeltaKernel <: TetraKernel end
+"g(x) = PV 1/x, G = x³ ln|x| / 6."
+struct PrincipalValueKernel <: TetraKernel end
+"g(x) = 1/x² (Hadamard finite part), G = −x² ln|x| / 2."
+struct InverseSquareKernel <: TetraKernel end
+
+@inline function _taylor(::UnitKernel, c::Float64, n::Int)
+    n == 0 && return c^4 / 24
+    n == 1 && return c^3 / 6
+    n == 2 && return c^2 / 4
+    n == 3 && return c / 6
+    return n == 4 ? 1 / 24 : 0.0
 end
 
-# ---------------------------------------------------------------------------
-# tetrahedron_array_init  ->  tet_array() :: SMatrix{6,20,Int}
-# The 6x20 integer stencil indices (with Kawamura correction).
-# ---------------------------------------------------------------------------
-function tet_array()::SMatrix{6,20,Int,120}
-    ta = Matrix{Int}(undef, 6, 20)
-    # with correction, Kawamura PRB 89 094515
-    ta[1, 1:4] = [22, 38, 39, 43]
-    ta[2, 1:4] = [22, 42, 38, 43]
-    ta[3, 1:4] = [22, 26, 42, 43]
-    ta[4, 1:4] = [22, 27, 26, 43]
-    ta[5, 1:4] = [22, 23, 27, 43]
-    ta[6, 1:4] = [22, 39, 23, 43]
-    #
-    ta[1, 5:20] = [6, 37, 35, 64, 5, 33, 56, 48, 1, 54, 40, 47, 59, 23, 42, 18]
-    ta[2, 5:20] = [2, 46, 33, 64, 6, 41, 54, 44, 1, 62, 34, 48, 63, 18, 47, 17]
-    ta[3, 5:20] = [18, 10, 41, 64, 2, 9, 62, 60, 1, 30, 58, 44, 47, 38, 27, 21]
-    ta[4, 5:20] = [17, 28, 9, 64, 18, 11, 30, 59, 1, 32, 25, 60, 48, 21, 44, 5]
-    ta[5, 5:20] = [21, 19, 11, 64, 17, 3, 32, 63, 1, 24, 31, 59, 44, 26, 39, 6]
-    ta[6, 5:20] = [5, 55, 3, 64, 21, 35, 24, 47, 1, 56, 7, 63, 60, 6, 59, 2]
-    @assert all(1 <= ta[i, j] <= 64 for i in 1:6, j in 1:20) "stencil transcription error"
-    return SMatrix{6,20,Int,120}(ta)
+@inline function _taylor(::DeltaKernel, c::Float64, n::Int)
+    (c <= 0 || n > 3) && return 0.0
+    n == 0 && return c^3 / 6
+    n == 1 && return c^2 / 2
+    return n == 2 ? c / 2 : 1 / 6
 end
 
-# ---------------------------------------------------------------------------
-# tetrahedron_log1p  ->  tet_log1p(x) :: Float64
-# Numerically-stable log(1+x).
-# ---------------------------------------------------------------------------
-function tet_log1p(x::Float64)::Float64
-    if abs(x) > 0.5
-        return log(abs(1.0 + x))
+@inline function _taylor(::PrincipalValueKernel, c::Float64, n::Int)
+    # G⁽ⁿ⁾ = (−1)ⁿ (n−4)! / c^(n−3) for n ≥ 4
+    n >= 4 && return (isodd(n) ? -1.0 : 1.0) / (n * (n - 1) * (n - 2) * (n - 3) * c^(n - 3))
+    L = log(abs(c))
+    n == 0 && return c^3 * L / 6
+    n == 1 && return c^2 * (L / 2 + 1 / 6)
+    return n == 2 ? c * (L + 5 / 6) / 2 : (L + 11 / 6) / 6
+end
+
+@inline function _taylor(::InverseSquareKernel, c::Float64, n::Int)
+    # G⁽ⁿ⁾ = (−1)ⁿ (n−3)! / c^(n−2) for n ≥ 3
+    n >= 3 && return (isodd(n) ? -1.0 : 1.0) / (n * (n - 1) * (n - 2) * c^(n - 2))
+    L = log(abs(c))
+    n == 0 && return -c^2 * L / 2
+    return n == 1 ? -c * (L + 1 / 2) : -(L + 3 / 2) / 2
+end
+
+# ---------------------------------------------------------------------------------------------
+# Divided differences that stay accurate for close and repeated nodes
+# ---------------------------------------------------------------------------------------------
+
+# A group of sorted nodes y_i ≤ … ≤ y_j is summed as a series when its spread is below this
+# fraction of its distance from x = 0, the only point where the G above are not analytic.
+# The series then converges like (τ/2)ᵐ; the recursion used otherwise loses at most a factor
+# ~1/τ per level.
+const _CLUSTER_RATIO = 0.1
+const _SERIES_MAX_TERMS = 40
+
+@inline function _is_cluster(lo::Float64, hi::Float64)
+    dist = lo > 0 ? lo : (hi < 0 ? -hi : 0.0)
+    return hi - lo <= _CLUSTER_RATIO * dist
+end
+
+# G[y_i … y_j] = Σ_m a_{k+m} h_m(y − c),  k = j − i,  a_n = G⁽ⁿ⁾(c)/n!,  h_m the complete
+# homogeneous symmetric polynomial of degree m (exact for each power (x − c)ⁿ).
+function _cluster_series(K::TetraKernel, y::NTuple{5,Float64}, i::Int, j::Int)
+    k = j - i
+    c = (y[i] + y[j]) / 2
+    total = _taylor(K, c, k)
+    y[i] == y[j] && return total
+    d = ntuple(v -> v <= k + 1 ? y[i+v-1] - c : 0.0, Val(5))
+    h = ntuple(_ -> 1.0, Val(5))             # h[v] = h_m(d_1 … d_v), here m = 0
+    small = 0
+    for m in 1:_SERIES_MAX_TERMS
+        h1 = d[1] * h[1]                     # h_m(d_1…d_v) = h_m(d_1…d_{v−1}) + d_v h_{m−1}(d_1…d_v)
+        h2 = h1 + d[2] * h[2]
+        h3 = h2 + d[3] * h[3]
+        h4 = h3 + d[4] * h[4]
+        h = (h1, h2, h3, h4, h4 + d[5] * h[5])
+        term = _taylor(K, c, k + m) * h[k+1]
+        total += term
+        # h_m can vanish by symmetry for a single m, so require two negligible terms in a row
+        small = abs(term) <= eps(Float64) * abs(total) ? small + 1 : 0
+        small == 2 && break
+    end
+    return total
+end
+
+"""
+    divided_difference(K, y) -> G[y₁, …, y₅]
+
+Fourth-order divided difference of the antiderivative G of kernel `K` on five nodes sorted
+in ascending order; equal nodes are allowed (confluent difference).
+"""
+function divided_difference(K::TetraKernel, y::NTuple{5,Float64})
+    t = ntuple(i -> _taylor(K, y[i], 0), Val(5))      # t[i] = G[y_i … y_{i+len−1}]
+    for len in 2:5, i in 1:(6-len)
+        j = i + len - 1
+        v = _is_cluster(y[i], y[j]) ? _cluster_series(K, y, i, j) :
+            (t[i+1] - t[i]) / (y[j] - y[i])
+        t = Base.setindex(t, v, i)
+    end
+    return t[1]
+end
+
+# Sorting network for four values: returns the permutation that orders them.
+@inline function _sortperm4(x::SVector{4,Float64})
+    p = (1, 2, 3, 4)
+    swap(p, a, b) = x[p[a]] > x[p[b]] ? Base.setindex(Base.setindex(p, p[b], a), p[a], b) : p
+    p = swap(p, 1, 2); p = swap(p, 3, 4); p = swap(p, 1, 3); p = swap(p, 2, 4)
+    return swap(p, 2, 3)
+end
+
+"""
+    tetra_weights(K, Δ) -> SVector{4}
+
+Corner weights w with `∫_T F g(Δ) d³k = |det t| Σ_i F_i w_i` for F and Δ linear on the
+tetrahedron T with edge matrix t, `Δ` the four corner values and g the kernel `K`
+(w_i = G[Δ₁, Δ₂, Δ₃, Δ₄, Δ_i]). Σ_i w_i is the integral of g(Δ) itself in units of |det t|.
+
+A corner value lying exactly on the singular point x = 0 of a singular kernel is moved off
+it by a relative 10⁻¹² (where the plane Δ = 0 only touches the tetrahedron the integral
+need not exist; this keeps the result finite). All four values zero gives zero weights.
+"""
+function tetra_weights(K::TetraKernel, Δ::SVector{4,Float64})
+    K isa DeltaKernel && maximum(Δ) <= 0 && return zero(SVector{4,Float64})
+    if K isa Union{PrincipalValueKernel,InverseSquareKernel} && any(iszero, Δ)
+        scale = maximum(abs, Δ)
+        scale == 0 && return zero(SVector{4,Float64})
+        Δ = map(x -> x == 0 ? 1e-12 * scale : x, Δ)
+    end
+    p = _sortperm4(Δ)
+    x = (Δ[p[1]], Δ[p[2]], Δ[p[3]], Δ[p[4]])
+    w = ntuple(Val(4)) do s                        # repeat the s-th smallest node
+        divided_difference(K, ntuple(i -> x[i <= s ? i : i - 1], Val(5)))
+    end
+    q = invperm(p)
+    return SVector(w[q[1]], w[q[2]], w[q[3]], w[q[4]])
+end
+
+# ---------------------------------------------------------------------------------------------
+# Higher-order correction (Kawamura et al., Table I)
+# ---------------------------------------------------------------------------------------------
+
+"""
+The 20 sampling points of one tetrahedron in barycentric coordinates (k = Σ_i λ_i k_i): the
+corners k₁…k₄ and the 16 outer points of Kawamura et al. (2k₁−k₂, …, k₃−k₄+k₁).
+"""
+const TETRA_POINTS = (
+    (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1),
+    (2, -1, 0, 0), (0, 2, -1, 0), (0, 0, 2, -1), (-1, 0, 0, 2),
+    (2, 0, -1, 0), (0, 2, 0, -1), (-1, 0, 2, 0), (0, -1, 0, 2),
+    (2, 0, 0, -1), (-1, 2, 0, 0), (0, -1, 2, 0), (0, 0, -1, 2),
+    (-1, 1, 0, 1), (1, -1, 1, 0), (0, 1, -1, 1), (1, 0, 1, -1))
+
+# Exponents of the 20 cubic monomials λ₁^a λ₂^b λ₃^c λ₄^d (a+b+c+d = 3): a basis of the cubic
+# polynomials on the tetrahedron.
+_cubic_exponents() = [(a, b, c, 3 - a - b - c) for a in 0:3 for b in 0:(3-a) for c in 0:(3-a-b)]
+
+# ∫_T Π λ_i^{e_i} d³k / |T| = 3! Π e_i! / (Σ e_i + 3)!
+_simplex_moment(e) = Rational{BigInt}(6 * prod(factorial.(e)), factorial(sum(e) + 3))
+
+"""
+    tetra_correction_matrix() -> 4×20 Matrix{Rational{BigInt}}
+
+Row i holds the weights of the 20 samples ([`TETRA_POINTS`](@ref)) in the corrected value at
+corner i: the samples fix a cubic polynomial P; the corrected corner values c are those of the
+linear function ℓ = Σ_i c_i λ_i that minimises ∫_T (P − ℓ)² d³k. Derived here in exact
+arithmetic rather than tabulated: all entries are integers over 1260 and each row sums to 1.
+"""
+function tetra_correction_matrix()
+    expo = _cubic_exponents()
+    unit(i) = ntuple(j -> Int(j == i), 4)
+    # samples = vander · (monomial coefficients of P)
+    vander = [Rational{BigInt}(prod(big.(pt) .^ e)) for pt in TETRA_POINTS, e in expo]
+    # normal equations  Σ_j ⟨λ_i λ_j⟩ c_j = ⟨λ_i P⟩
+    gram = [_simplex_moment(unit(i) .+ unit(j)) for i in 1:4, j in 1:4]
+    rhs = [_simplex_moment(unit(i) .+ e) for i in 1:4, e in expo]
+    return gram \ (rhs / vander)
+end
+
+"Float64 copy of [`tetra_correction_matrix`](@ref)."
+const TETRA_CORRECTION = SMatrix{4,20,Float64}(tetra_correction_matrix())
+
+# ---------------------------------------------------------------------------------------------
+# Cutting a tetrahedron at a constant-energy plane
+# ---------------------------------------------------------------------------------------------
+
+const _Bary = SMatrix{4,4,Float64,16}     # column c = barycentric coordinates of new corner c
+
+# Three tetrahedra filling the prism with triangular faces (a₁,a₂,a₃), (b₁,b₂,b₃) and edges
+# a_i–b_i. The two variants use different face diagonals; integrals must not depend on it.
+@inline function _prism(a1, a2, a3, b1, b2, b3, variant::Int)
+    variant == 1 && return (_Bary([a1 a2 a3 b3]), _Bary([a1 a2 b2 b3]), _Bary([a1 b1 b2 b3]))
+    return (_Bary([a1 a2 a3 b1]), _Bary([a2 a3 b1 b3]), _Bary([a2 b1 b2 b3]))
+end
+
+"""
+    cut_below(e, level; variant=1, inclusive=false) -> (n, pieces)
+
+Part of a tetrahedron where the linear function with corner values `e` is below `level` (or
+equal to it with `inclusive`, which matters only where the function is constant), as
+`n` ∈ 0:3 tetrahedra (Blöchl et al.: none, the corner tetrahedron, a wedge cut in three, the
+whole minus a corner cut in three, or the whole). `pieces[q]` is a 4×4 matrix whose columns
+are the barycentric coordinates of the corners of piece q: a linear function with corner
+values v has the values `pieces[q]' * v` there, and the piece fills the fraction
+`abs(det(pieces[q]))` of the volume.
+"""
+function cut_below(e::SVector{4,Float64}, level::Float64; variant::Int=1,
+                   inclusive::Bool=false)
+    whole = one(_Bary)
+    nbelow = inclusive ? count(<=(level), e) : count(<(level), e)
+    nbelow == 0 && return 0, (whole, whole, whole)
+    nbelow == 4 && return 1, (whole, whole, whole)
+    p = _sortperm4(e)
+    corner(i) = SVector{4,Float64}(ntuple(j -> Float64(j == p[i]), 4))
+    function crossing(i, j)                   # point of edge p_i–p_j on the plane
+        t = (level - e[p[i]]) / (e[p[j]] - e[p[i]])
+        return (1 - t) * corner(i) + t * corner(j)
+    end
+    if nbelow == 1
+        return 1, (_Bary([corner(1) crossing(1, 2) crossing(1, 3) crossing(1, 4)]), whole, whole)
+    elseif nbelow == 2
+        return 3, _prism(corner(1), crossing(1, 3), crossing(1, 4),
+                         corner(2), crossing(2, 3), crossing(2, 4), variant)
     else
-        y = 1.0 + x
-        z = y - 1.0
-        if z == 0
-            return x
-        else
-            return x * log(y) / z
-        end
-    end
-end
-
-# ---------------------------------------------------------------------------
-# tetrahedron_sort  ->  tet_sort(a, b1, b2, t)
-# Size-4 bubble sort of `a` ascending, permuting payloads b1, b2 identically,
-# and rebuilding the 3x3 edge matrix t so that after sorting
-#   t[:, i-1] = t_temp[:, ref[i]] - t_temp[:, ref[1]]   for i = 2..4
-# where t_temp has column 1 = 0 and columns 2..4 = original t columns 1..3.
-#
-# Value semantics (the Fortran routine sorts in place on copies — hence the reference's
-# `tetrahedron_sort` was ported as `tet_sort!` despite never mutating its arguments; the
-# StaticArrays version makes the copy-free value flow explicit).
-# ---------------------------------------------------------------------------
-function tet_sort(a::SVector{4,Float64}, b1::SVector{4,Float64}, b2::SVector{4,Float64},
-                  t::SMatrix{3,3,Float64,9})
-    am = MVector(a)
-    reference = MVector(1, 2, 3, 4)
-
-    # bubble sort (ascending), tracking permutation in `reference`
-    for i in 4:-1:1
-        for j in 1:(i-1)
-            if am[j] > am[j+1]
-                am[j], am[j+1] = am[j+1], am[j]
-                reference[j], reference[j+1] = reference[j+1], reference[j]
-            end
-        end
-    end
-
-    # t_temp: column 1 = 0, columns 2..4 = original t columns 1..3
-    tcols = (zero(SVector{3,Float64}), t[:, 1], t[:, 2], t[:, 3])
-    t1 = tcols[reference[1]]
-    tnew = hcat(tcols[reference[2]] - t1, tcols[reference[3]] - t1, tcols[reference[4]] - t1)
-    b1n = SVector(b1[reference[1]], b1[reference[2]], b1[reference[3]], b1[reference[4]])
-    b2n = SVector(b2[reference[1]], b2[reference[2]], b2[reference[3]], b2[reference[4]])
-    return SVector(am), b1n, b2n, tnew
-end
-
-# ---------------------------------------------------------------------------
-# utility_inv3 (from utility.F90) — inlined helper.
-# Returns b = adjoint of 3x3 matrix a, and det.  inverse(a) = b/det.
-# ---------------------------------------------------------------------------
-@inline function _tet_inv3(a::SMatrix{3,3,Float64,9})
-    b11 = a[2, 2] * a[3, 3] - a[3, 2] * a[2, 3]
-    b12 = a[2, 3] * a[3, 1] - a[3, 3] * a[2, 1]
-    b13 = a[2, 1] * a[3, 2] - a[3, 1] * a[2, 2]
-    b21 = a[3, 2] * a[1, 3] - a[1, 2] * a[3, 3]
-    b22 = a[3, 3] * a[1, 1] - a[1, 3] * a[3, 1]
-    b23 = a[3, 1] * a[1, 2] - a[1, 1] * a[3, 2]
-    b31 = a[1, 2] * a[2, 3] - a[2, 2] * a[1, 3]
-    b32 = a[1, 3] * a[2, 1] - a[2, 3] * a[1, 1]
-    b33 = a[1, 1] * a[2, 2] - a[2, 1] * a[1, 2]
-    # column-major constructor: (b11, b21, b31, b12, b22, b32, b13, b23, b33)
-    b = SMatrix{3,3,Float64,9}(b11, b21, b31, b12, b22, b32, b13, b23, b33)
-    det = a[1, 1] * b11 + a[1, 2] * b12 + a[1, 3] * b13
-    return b, det
-end
-
-# ---------------------------------------------------------------------------
-# tetrahedron_jacobian  ->  tet_jacobian(t, x, type_) :: Float64
-# Jacobian part of surface integrations (lines 543-594).
-# ---------------------------------------------------------------------------
-function tet_jacobian(t::SMatrix{3,3,Float64,9}, x::SVector{3,Float64}, type_::Int)::Float64
-    J = MMatrix{3,2,Float64}(undef)
-    if type_ == 1
-        J[1, 1] = -x[1]; J[1, 2] = -x[1]
-        J[2, 1] = x[2];  J[2, 2] = 0.0
-        J[3, 1] = 0.0;   J[3, 2] = x[3]
-    elseif type_ == 2
-        J[1, 1] = x[1];  J[1, 2] = 0.0
-        J[2, 1] = 0.0;   J[2, 2] = x[2]
-        J[3, 1] = 1.0 - x[1] - x[3]; J[3, 2] = -x[3]
-    elseif type_ == 3
-        y = x[1] * (x[2] - 1.0) * x[3] / (-x[2] + x[1] * x[2] + x[2] * x[3] - x[1] * x[3])
-        J[1, 1] = x[1] - y;   J[1, 2] = -y
-        J[2, 1] = y - 1.0;    J[2, 2] = y - 1.0 + x[2]
-        J[3, 1] = 1.0 - x[1]; J[3, 2] = 0.0
-    else
-        J[1, 1] = x[1];  J[1, 2] = 0.0
-        J[2, 1] = 0.0;   J[2, 2] = x[2]
-        J[3, 1] = 1.0 - x[1] - x[3]; J[3, 2] = 1.0 - x[2] - x[3]
-    end
-    Ans = 0.0
-    @inbounds for j_ in 1:3
-        for k in 1:3
-            for a in 1:3
-                for b in 1:3
-                    for c in 1:3
-                        for d in 1:3
-                            Ans = Ans + t[j_, a] * t[j_, b] * t[k, c] * t[k, d] *
-                                        J[a, 1] * J[c, 2] * (J[b, 1] * J[d, 2] - J[b, 2] * J[d, 1])
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return sqrt(abs(Ans))
-end
-
-# ---------------------------------------------------------------------------
-# tetrahedron_integral  ->  tet_integral(F, D, t, hw, type_, cutoff, avoid_deg)
-# The core analytic single-tetrahedron integral (lines 270-486).
-# F, D are length-4; t is 3x3.
-# ---------------------------------------------------------------------------
-function tet_integral(F_in::StaticVector{4,Float64}, D_in::StaticVector{4,Float64},
-                      t_in::StaticMatrix{3,3,Float64},
-                      hw::Float64, type_::Int, tet_cutoff::Float64, avoid_deg::Float64)::Float64
-    Ds, Fs, _, t = tet_sort(SVector(D_in), SVector(F_in), zero(SVector{4,Float64}),
-                            SMatrix{3,3,Float64,9}(t_in))
-    D = MVector(Ds)
-    F = MVector(Fs)
-    Ans = 0.0
-
-    dd = zero(MVector{3,Float64})
-    ll = zero(MVector{3,Float64})
-    ff = 1.0
-    Det_t = 0.0
-
-    # case 1 and 3: nondissipative part, case 2: dissipative part
-    if type_ == 1 || type_ == 3
-        if type_ == 3
-            # treatment for accidental small band splitting (but degenerate actually)
-            for j in 1:4
-                if abs(D[j]) < avoid_deg
-                    D[j] = avoid_deg * (abs(D[j]) / D[j])
-                    fill!(F, 0.0)
-                end
-            end
-        end
-
-        # cutoff treatment, hw == 0.0 for case 3. NB: keeps the D pairs used squared in the
-        # dd/ff denominators below separated by at least ~tet_cutoff — load-bearing for the
-        # 1/(dd[a]·(dd[a]−dd[b]))² factors, do not simplify away.
-        DAV = (D[2] + D[3]) / 2.0
-        if abs((D[2] - D[3]) / (DAV + hw)) < tet_cutoff
-            D_small_prev = D[2]
-            D_large_prev = D[3]
-            D[3] = DAV + 0.5 * abs(DAV + hw) * tet_cutoff
-            D[2] = DAV - 0.5 * abs(DAV + hw) * tet_cutoff
-            if D[1] > D[2]
-                D[1] = D[1] + (D[2] - D_small_prev)
-            end
-            if D[3] > D[4]
-                D[4] = D[4] + (D[3] - D_large_prev)
-            end
-        end
-        DAV = (D[1] + D[2]) / 2.0
-        if abs((D[1] - D[2]) / (DAV + hw)) < tet_cutoff
-            if D[2] > 0
-                D[1] = D[2] * (2.0 - tet_cutoff) / (2.0 + tet_cutoff)
-            else
-                D[1] = D[2] * (2.0 + tet_cutoff) / (2.0 - tet_cutoff)
-            end
-        end
-        DAV = (D[3] + D[4]) / 2.0
-        if abs((D[3] - D[4]) / (DAV + hw)) < tet_cutoff
-            if D[3] > 0
-                D[4] = D[3] * (2.0 + tet_cutoff) / (2.0 - tet_cutoff)
-            else
-                D[4] = D[3] * (2.0 - tet_cutoff) / (2.0 + tet_cutoff)
-            end
-        end
-
-        # intermediate variables for case 1 and 3
-        for i in 1:3
-            dd[i] = (D[4] - D[i]) / (D[i] + hw)
-            ll[i] = tet_log1p(dd[i])
-        end
-        ff = 1.0
-
-        # determinant factor from parametrisation (tetrahedron volume)
-        Det_t = abs(t[1, 1] * t[2, 2] * t[3, 3] + t[1, 2] * t[2, 3] * t[3, 1] + t[1, 3] * t[2, 1] * t[3, 2]
-                    - t[1, 1] * t[2, 3] * t[3, 2] - t[1, 3] * t[2, 2] * t[3, 1] - t[1, 2] * t[2, 1] * t[3, 3])
-    end
-
-    bb = zero(MVector{4,Float64})
-    cc = zero(MMatrix{4,3,Float64})
-
-    if type_ == 1
-        for i in 1:3
-            a = i
-            b = mod(i, 3) + 1
-            c = mod(i + 1, 3) + 1
-            cc[a, a] = -(1.0 + dd[a]) * (3.0 * dd[a]^2 - 2.0 * (dd[b] + dd[c]) * dd[a] + dd[b] * dd[c]) *
-                       ((dd[b] - dd[c]) * dd[b] * dd[c])^2
-            cc[b, a] = -dd[a] * (1.0 + dd[b]) * (dd[c] - dd[a]) * ((dd[b] - dd[c]) * dd[b] * dd[c])^2
-            cc[c, a] = dd[a] * (1.0 + dd[c]) * (dd[a] - dd[b]) * ((dd[b] - dd[c]) * dd[b] * dd[c])^2
-            cc[4, a] = -(dd[a] - dd[b]) * (dd[c] - dd[a]) * ((dd[b] - dd[c]) * dd[b] * dd[c])^2
-            bb[a] = cc[4, a] * dd[a]
-            ff = ff * (1.0 + dd[a]) / (dd[a] * (dd[a] - dd[b]))^2
-        end
-        bb[4] = -dd[1] * dd[2] * dd[3] * ((dd[1] - dd[2]) * (dd[2] - dd[3]) * (dd[3] - dd[1]))^2
-        ff = -ff / 6.0
-
-        for i in 1:4
-            Ans = Ans + F[i] * (cc[i, 1] * ll[1] + cc[i, 2] * ll[2] + cc[i, 3] * ll[3] + bb[i])
-        end
-        Ans = Ans * ff / (D[4] + hw)
-
-        return Ans * Det_t
-
-    elseif type_ == 2
-        # calculate integ d2k / |grad D| * F(k)
-
-        # obtaining |grad D|
-        t_inverse, Det_t = _tet_inv3(t)
-        t_inverse = t_inverse ./ Det_t
-
-        GradD = 0.0
-        for i in 1:3
-            for j in 1:3
-                for k in 1:3
-                    GradD = GradD + t_inverse[i, k] * t_inverse[j, k] *
-                                    (D[i+1] - D[1]) * (D[j+1] - D[1])
-                end
-            end
-        end
-        GradD = sqrt(abs(GradD))
-
-        # F_uv is DIMENSION(0:2) in Fortran (0-based); map F_uv(0),F_uv(1),F_uv(2)
-        if hw < D[1]
-            Ans = 0.0
-        elseif hw < D[2]
-            # parametrization
-            x = SVector((hw - D[1]) / (D[2] - D[1]),
-                        (hw - D[1]) / (D[3] - D[1]),
-                        (hw - D[1]) / (D[4] - D[1]))
-            # Jacobian factor
-            Jac = tet_jacobian(t, x, 1)
-            # integration formula
-            F_uv0 = F[1] + (F[2] - F[1]) * x[1]
-            F_uv1 = (F[3] - F[1]) * x[2] - (F[2] - F[1]) * x[1]
-            F_uv2 = (F[4] - F[1]) * x[3] - (F[2] - F[1]) * x[1]
-            Ans = Jac * (F_uv0 / 2.0 + (F_uv1 + F_uv2) / 6.0) / GradD
-        elseif hw < D[3]
-            # parametrization
-            x = SVector((hw - D[4]) / (D[2] - D[4]),
-                        (hw - D[1]) / (D[3] - D[1]),
-                        (hw - D[1]) / (D[4] - D[1]))
-
-            ## triangle 1
-            Jac = tet_jacobian(t, x, 2)
-            F_uv0 = F[1] + (F[4] - F[1]) * x[3]
-            F_uv1 = (F[2] - F[1]) * x[1] + (F[4] - F[1]) * (1.0 - x[1] - x[3])
-            F_uv2 = (F[3] - F[1]) * x[2] - (F[4] - F[1]) * x[3]
-            Ans = Jac * (F_uv0 / 2.0 + (F_uv1 + F_uv2) / 6.0)
-
-            ## triangle 2
-            y = (hw - D[3]) / (D[2] - D[3])
-            Jac = tet_jacobian(t, x, 3)
-            F_uv0 = F[1] + (F[2] - F[1]) * y + (F[3] - F[1]) * (1.0 - y)
-            F_uv1 = (F[2] - F[1]) * (x[1] - y) +
-                    (F[3] - F[1]) * (y - 1.0) + (F[4] - F[1]) * (1.0 - x[1])
-            F_uv2 = -(F[2] - F[1]) * y + (F[3] - F[1]) * (y - 1.0 + x[2])
-            Ans = Ans + Jac * (F_uv0 / 2.0 + (F_uv1 + F_uv2) / 6.0)
-
-            Ans = Ans / GradD
-        elseif hw < D[4]
-            # parametrization
-            x = SVector((hw - D[4]) / (D[2] - D[4]),
-                        (hw - D[4]) / (D[3] - D[4]),
-                        (hw - D[1]) / (D[4] - D[1]))
-            Jac = tet_jacobian(t, x, 4)
-            F_uv0 = F[1] + (F[4] - F[1]) * x[3]
-            F_uv1 = (F[2] - F[1]) * x[1] + (F[4] - F[1]) * (1.0 - x[1] - x[3])
-            F_uv2 = (F[3] - F[1]) * x[2] + (F[4] - F[1]) * (1.0 - x[2] - x[3])
-            Ans = Jac * (F_uv0 / 2.0 + (F_uv1 + F_uv2) / 6.0) / GradD
-        else
-            Ans = 0.0
-        end
-        return Ans
-
-    elseif type_ == 3
-        for i in 1:3
-            a = i
-            b = mod(i, 3) + 1
-            c = mod(i + 1, 3) + 1
-            cc[a, a] = -(1.0 + dd[a]) * (2.0 * dd[a]^3 + (3.0 - dd[b] - dd[c]) * dd[a]^2
-                                         - 2.0 * (dd[b] + dd[c]) * dd[a] + dd[b] * dd[c]) *
-                       ((dd[b] - dd[c]) * dd[b] * dd[c])^2
-            cc[b, a] = -(1.0 + dd[a]) * dd[a] * (1.0 + dd[b]) * (dd[c] - dd[a]) *
-                       ((dd[b] - dd[c]) * dd[b] * dd[c])^2
-            cc[c, a] = (1.0 + dd[a]) * dd[a] * (1.0 + dd[c]) * (dd[a] - dd[b]) *
-                       ((dd[b] - dd[c]) * dd[b] * dd[c])^2
-            cc[4, a] = -(1.0 + dd[a]) * (dd[a] - dd[b]) * (dd[c] - dd[a]) *
-                       ((dd[b] - dd[c]) * dd[b] * dd[c])^2
-            bb[a] = cc[4, a] * dd[a]
-            ff = ff * (1.0 + dd[a]) / (dd[a] * (dd[a] - dd[b]))^2
-        end
-        bb[4] = -dd[1] * dd[2] * dd[3] * ((dd[1] - dd[2]) * (dd[2] - dd[3]) * (dd[3] - dd[1]))^2
-        ff = ff / 2.0
-        for i in 1:4
-            Ans = Ans + F[i] * (cc[i, 1] * ll[1] + cc[i, 2] * ll[2] + cc[i, 3] * ll[3] + bb[i])
-        end
-        Ans = Ans * ff / (D[4] + hw)^2
-
-        return Ans * Det_t
-    else
-        return 0.0
-    end
-end
-
-# ---------------------------------------------------------------------------
-# tetrahedron_fermidirac  ->  tet_fermidirac(F, E_ref, E2, t, hw, Ef, type_, cutoff, avoid_deg)
-# The 5-case Fermi-level split (lines 169-267).
-# ---------------------------------------------------------------------------
-function tet_fermidirac(F::SVector{4,Float64}, E_ref::SVector{4,Float64},
-                        E2::SVector{4,Float64},
-                        t::SMatrix{3,3,Float64,9}, hw::Float64, Ef::Float64, type_::Int,
-                        tet_cutoff::Float64, avoid_deg::Float64)::Float64
-    Ans = 0.0
-    # sorting vertices according to E_ref
-    E1_s, E2_s, F_s, t_s = tet_sort(E_ref, E2, F, t)
-    D = E1_s .- E2_s
-
-    F_small = zero(MVector{4,Float64})
-    D_small = zero(MVector{4,Float64})
-    t_small = MMatrix{3,3,Float64}(undef)
-
-    # case 1,2,3,4,5
-    if Ef < E1_s[1]                 # case 1: zero
-        Ans = Ans + 0.0
-    elseif Ef < E1_s[2]             # case 2: a small tet.
-
-        x = SVector((Ef - E1_s[1]) / (E1_s[2] - E1_s[1]),
-                    (Ef - E1_s[1]) / (E1_s[3] - E1_s[1]),
-                    (Ef - E1_s[1]) / (E1_s[4] - E1_s[1]))
-
-        F_small[1] = F_s[1]
-        D_small[1] = D[1]
-        for i in 1:3
-            F_small[i+1] = F_s[1] + (F_s[i+1] - F_s[1]) * x[i]
-            D_small[i+1] = D[1] + (D[i+1] - D[1]) * x[i]
-            t_small[:, i] = t_s[:, i] .* x[i]
-        end
-        Ans = Ans + tet_integral(F_small, D_small, t_small, hw, type_, tet_cutoff, avoid_deg)
-
-    elseif Ef < E1_s[3]             # case 3: two tet.'s with cases 2 and 4
-
-        x = SVector((Ef - E1_s[4]) / (E1_s[2] - E1_s[4]),
-                    (Ef - E1_s[1]) / (E1_s[3] - E1_s[1]),
-                    (Ef - E1_s[1]) / (E1_s[4] - E1_s[1]))
-        y = (Ef - E1_s[3]) / (E1_s[2] - E1_s[3])
-
-        F_small .= F_s
-        D_small .= D
-        t_small .= t_s
-        F_small[4] = F_s[1] + (F_s[4] - F_s[1]) * x[3]
-        D_small[4] = D[1] + (D[4] - D[1]) * x[3]
-        t_small[:, 3] = t_s[:, 3] .* x[3]
-        Ans = Ans + tet_integral(F_small, D_small, t_small, hw, type_, tet_cutoff, avoid_deg)
-
-        F_small[1] = F_s[1] + (F_s[3] - F_s[1]) * x[2]
-        F_small[2] = F_s[3] + (F_s[2] - F_s[3]) * y
-        D_small[1] = D[1] + (D[3] - D[1]) * x[2]
-        D_small[2] = D[3] + (D[2] - D[3]) * y
-        t_small[:, 1] = t_s[:, 1] .* y .+ t_s[:, 2] .* (1 - y - x[2])
-        t_small[:, 2] = t_s[:, 2] .* (1 - x[2])
-        t_small[:, 3] = t_s[:, 3] .* x[3] .- t_s[:, 2] .* x[2]
-        Ans = Ans - tet_integral(F_small, D_small, t_small, hw, type_, tet_cutoff, avoid_deg)
-
-        F_small[1] = F_s[4] + (F_s[2] - F_s[4]) * x[1]
-        F_small[3] = F_small[2]
-        F_small[2] = F_s[2]
-        D_small[1] = D[4] + (D[2] - D[4]) * x[1]
-        D_small[3] = D_small[2]
-        D_small[2] = D[2]
-        t_small[:, 1] = (t_s[:, 1] .- t_s[:, 3]) .* (1 - x[1])
-        t_small[:, 2] = t_s[:, 1] .* (y - x[1]) .+ t_s[:, 2] .* (1 - y) .+ t_s[:, 3] .* (x[1] - 1)
-        t_small[:, 3] = -t_s[:, 1] .* x[1] .+ t_s[:, 3] .* (x[1] + x[3] - 1)
-        Ans = Ans + tet_integral(F_small, D_small, t_small, hw, type_, tet_cutoff, avoid_deg)
-
-    elseif Ef < E1_s[4]             # case 4: a large tet. - a small tet.
-
-        x = SVector((Ef - E1_s[4]) / (E1_s[2] - E1_s[4]),
-                    (Ef - E1_s[4]) / (E1_s[3] - E1_s[4]),
-                    (Ef - E1_s[1]) / (E1_s[4] - E1_s[1]))
-
-        F_small[1] = F_s[4]
-        F_small[2] = F_s[1] + (F_s[4] - F_s[1]) * x[3]
-        F_small[3] = F_s[4] + (F_s[2] - F_s[4]) * x[1]
-        F_small[4] = F_s[4] + (F_s[3] - F_s[4]) * x[2]
-        D_small[1] = D[4]
-        D_small[2] = D[1] + (D[4] - D[1]) * x[3]
-        D_small[3] = D[4] + (D[2] - D[4]) * x[1]
-        D_small[4] = D[4] + (D[3] - D[4]) * x[2]
-        t_small[:, 1] = -t_s[:, 3] .* (1 - x[3])
-        t_small[:, 2] = (t_s[:, 1] .- t_s[:, 3]) .* x[1]
-        t_small[:, 3] = (t_s[:, 2] .- t_s[:, 3]) .* x[2]
-        Ans = Ans + tet_integral(F_s, D, t_s, hw, type_, tet_cutoff, avoid_deg) -
-              tet_integral(F_small, D_small, t_small, hw, type_, tet_cutoff, avoid_deg)
-
-    else                            # case 5: a large tet.
-        Ans = Ans + tet_integral(F_s, D, t_s, hw, type_, tet_cutoff, avoid_deg)
-    end
-
-    return Ans
-end
-
-# ---------------------------------------------------------------------------
-# tetrahedron_spinhall  ->  tet_spinhall(F, E1, E2, t, hw, Ef, type_, cutoff, avoid_deg)
-# flag1/flag2 quick-zero, then
-#   tet_fermidirac(F, E1, E2, ...) - tet_fermidirac(F, E2, E1, ...)   (lines 125-167).
-# ---------------------------------------------------------------------------
-function tet_spinhall(F::SVector{4,Float64}, E1::SVector{4,Float64}, E2::SVector{4,Float64},
-                      t::SMatrix{3,3,Float64,9}, hw::Float64, Ef::Float64, type_::Int,
-                      tet_cutoff::Float64, avoid_deg::Float64)::Float64
-    # fnk-fmk = 0 then quickly returns zero
-    flag1 = true
-    flag2 = true
-    for i in 1:4
-        occ1 = E1[i] < Ef ? 1.0 : 0.0
-        occ2 = E2[i] < Ef ? 1.0 : 0.0
-        if occ1 != 1.0 || occ2 != 1.0
-            flag1 = false
-        end
-        if occ1 != 0.0 || occ2 != 0.0
-            flag2 = false
-        end
-    end
-    if flag1 || flag2
-        return 0.0
-    else
-        return tet_fermidirac(F, E1, E2, t, hw, Ef, type_, tet_cutoff, avoid_deg) -
-               tet_fermidirac(F, E2, E1, t, hw, Ef, type_, tet_cutoff, avoid_deg)
+        return 3, _prism(corner(1), corner(2), corner(3),
+                         crossing(1, 4), crossing(2, 4), crossing(3, 4), variant)
     end
 end

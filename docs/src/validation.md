@@ -1,15 +1,15 @@
 # Validation
 
 Every feature in this package is anchored to an oracle. This page explains the methodology
-and records the headline results; per-algorithm details (conventions, exact anchors, file
-formats) live in the repository's `docs/reference-notes/`.
+and records the headline results; the exact reference numbers are in the
+test files.
 
 ## Methodology
 
 **Only gauge-invariant quantities are compared.** Band energies, spread components
 (Ω, Ω_I, Ω_OD, Ω_D), Wannier centres, and physical response tensors are well-defined;
 individual U(k) or H(R) matrix elements are gauge-dependent and are never used as validation
-targets (except where the reference-exact `:w90` optimiser makes the whole gauge trajectory
+targets (except where the `:w90` optimiser, with the same iterates as `wannier90.x`, makes the gauge
 reproducible, e.g. for byte-identical file comparisons).
 
 Three classes of oracle, in decreasing order of strength:
@@ -20,11 +20,11 @@ Three classes of oracle, in decreasing order of strength:
 2. **Self-generated oracles** — for features without shipped tests (converged spreads,
    ballistic transport, `-pp` for new modes), a locally built `wannier90.x`/`postw90.x` is run
    on controlled inputs and its outputs compared byte-for-byte or at file precision.
-3. **Cross-package validation** — where no Fortran reference exists at all (circular injection
-   current), the same tight-binding model is evaluated by an independent code (WannierBerri)
+3. **Cross-package validation** — where Wannier90 has no such feature (injection
+   current, real part), the same tight-binding model is evaluated by an independent code (WannierBerri)
    and the results compared, with the agreement level and its limiting factor stated.
 
-The suite has **454 tests across 35 test sets**, passing identically at 1 and 8 threads.
+The suite has 1117 tests in nine files (count of 29 December 2026; one more is marked as skipped).
 Tests degrade gracefully: cases needing the reference clone or optional tools skip rather
 than fail.
 
@@ -55,7 +55,7 @@ anchors; all in the suite):
 | AHC (adaptive + Fermi scan) | Fe: (0.0334, 0.0572, 1222.1510) S/cm digit-exact; 33/33 scan values ≤ 5·10⁻⁷ |
 | Kubo σ(ω) + JDOS | Fe: `kubo_S/A`/`jdos` files byte-identical (E16.8) |
 | Orbital magnetisation | Fe: 0.0431 μ_B/cell = benchmark; `transl_inv_full` variant 0.0415 |
-| Spin Hall (Qiao/Ryoo/tetrahedron) | Pt: 201 Fermi levels ≤ 4·10⁻⁸ rel; Ryoo and tetrahedron oracles exact |
+| Spin Hall (Qiao/Ryoo/tetrahedron) | Pt, Qiao: benchmark Fermi scan at spot levels to 10⁻⁵; Ryoo: benchmark frequency scan to 10⁻⁵ (ω = 0) and 10⁻⁴; tetrahedron: own values, 0.6–4 % from the benchmark (see [compatibility](wannier90-compat.md)) |
 | Shift current | GaAs: five oracles ≤ 2·10⁻⁷ abs (harness tolerance 10⁻⁶) |
 | k·p | GaAs: order-0 byte-identical |
 | Gyrotropic | Te: five of six oracle files byte-identical |
@@ -79,7 +79,7 @@ families.
 | PDWF | graphene Ω = 15.803350 (3·10⁻⁷) |
 | dis_spheres | LaVO₃ Ω = 7.508128 (2·10⁻¹¹) |
 | Γ-only (real-orthogonal) | all four gamma oracles to every printed digit; gauges exactly real |
-| Higher-order finite differences | KNbO₃ spread to 9 digits; Fe morb & Pt SHC higher-order oracles exact; `-pp` byte-identical |
+| Higher-order finite differences | KNbO₃ spread to 9 digits; Fe morb higher-order oracle exact, Pt SHC higher-order benchmark to 10⁻⁵ (depends on the degeneracy threshold, see [compatibility](wannier90-compat.md)); `-pp` byte-identical |
 | Stengel–Spaldin | state-function parity to 9–10 digits (see [compatibility](wannier90-compat.md) for why stopping points are not comparable) |
 | Guiding centres / precond / select_projections | silicon/GaAs oracles |
 
@@ -92,13 +92,3 @@ families.
 | Injection current | WannierBerri cross-validation on a shared TB model, ~10⁻⁴ agreement (degeneracy-regularisation limited) |
 | TB-model input | H(R)/r(R) file round-trip exact; Fe AHC reproduced from `_tb.dat` alone |
 | DFTK bridge | live silicon SCF: interpolated bands reproduce SCF eigenvalues to 10⁻¹² eV; SCDM and explicit projections reach the identical minimum |
-
-## Where the details live
-
-- `docs/reference-notes/parity-audit-2026.md` — the triaged survey of the reference feature
-  surface and its status.
-- `docs/reference-notes/remaining-gaps-2026-07.md` — conventions and anchors for the final
-  gap-closing slate.
-- One note per algorithm alongside them (kmesh, disentanglement, Berry modules, transport,
-  SHC variants, …) at implementation depth: exact Fortran formats, sign conventions, and the
-  quirks discovered on the way.

@@ -82,7 +82,7 @@ function main(seedname::AbstractString; pp::Bool=false, write_files::Bool=true, 
             @warn "skipping H(R)/bands: no band energies (.eig) available"
         else
             irvec, ndegen = wigner_seitz(model.lattice, model.kgrid.mp_grid)
-            Hr, _ = build_hr(result.U, result.eig_interp, model.kgrid, irvec)
+            Hr, _ = build_hr(model, result, irvec)
             need_hr && write_hr(seedname * "_hr.dat", model.num_wann, irvec, ndegen, Hr)
             if need_tb
                 rop = position_operator(model, result)

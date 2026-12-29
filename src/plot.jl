@@ -1,7 +1,5 @@
 # Real-space Wannier-function plotting (`wannier_plot = .true.`): read the periodic parts
 # u_{bk}(r) from UNK files, assemble w_n(r) on a plotting supercell in the converged gauge, and
-# write XCrySDen .xsf volumetric files. Follows plot.F90 (plot_wannier); see
-# docs/reference-notes/wannier-plot.md for the exact conventions.
 #
 #   w_n(r) = (1/N_k) Σ_k e^{i k·r} Σ_b [U_opt(k) U(k)]_{b n} u_{b k}(r mod cell)
 #
@@ -31,15 +29,22 @@ function read_unk(path::AbstractString)
     end
 end
 
-"Parse a Wannier90 range-vector string (`\"1-4,6\"`) into a sorted index list."
+"""
+    parse_range_list(str) -> Vector{Int}
+
+Parse a list of positive integers and ranges such as `"2, 6-8, 12"` into sorted, unique indices.
+Entries are separated by commas or blanks, and a range is written `6-8` or `6:8`.
+"""
 function parse_range_list(str::AbstractString)
+    entry = r"(\d+)(?:\s*[-:]\s*(\d+))?"
+    rest = replace(str, entry => " ")
+    all(c -> isspace(c) || c == ',', rest) || error("cannot read `$str` as a list of integers")
     out = Int[]
-    for tok in split(str, ',')
-        t = strip(tok)
-        isempty(t) && continue
-        m = match(r"^(\d+)\s*-\s*(\d+)$", t)
-        m === nothing ? push!(out, parse(Int, t)) :
-                        append!(out, parse(Int, m.captures[1]):parse(Int, m.captures[2]))
+    for m in eachmatch(entry, str)
+        first = parse(Int, m[1])
+        last = m[2] === nothing ? first : parse(Int, m[2])
+        first <= last || error("descending range `$(m.match)` in `$str`")
+        append!(out, first:last)
     end
     return sort!(unique!(out))
 end
@@ -48,9 +53,10 @@ end
     wannier_function_grid(model, win, result; list, supercell=(2,2,2), dir=".")
         -> (w, ng, los)
 
-Assemble the plotted Wannier functions on the supercell grid. Returns the complex 4-D array
-`w[ix, iy, iz, n]` (axes are the supercell grid offsets `los[d]:los[d]+ngs[d]*ng[d]-1`), the
-home-cell grid dims `ng`, and the lower bounds `los`. UNK files are read from `dir`.
+Real-space Wannier functions on a plotting supercell, from the UNK files in `dir`. Returns the
+complex array `w[ix, iy, iz, n]` (`n` counts the entries of `list`), the grid `ng` of one cell
+and the first grid index `los` of each axis: axis `d` holds the indices
+`los[d] : los[d] + supercell[d]*ng[d] − 1`.
 """
 function wannier_function_grid(model::Model, win::WinInput, result::WannierResult;
                                list::Vector{Int}=collect(1:model.num_wann),
@@ -58,69 +64,66 @@ function wannier_function_grid(model::Model, win::WinInput, result::WannierResul
     nk = nkpt(model.kgrid)
     nw = model.num_wann
     all(1 .<= list .<= nw) || error("wannier_plot_list entries must be in 1..$nw")
+    all(supercell .>= 1) || error("wannier_plot_supercell must be positive (got $supercell)")
 
-    # Window bookkeeping for the disentangled case (UNK holds all bands; keep lwindow ones).
-    wd = nothing
-    if result.disentangled
-        wd = dis_windows(model.eig, nw;
-                         win_min=win.dis_win_min, win_max=win.dis_win_max,
-                         froz_min=win.dis_froz_min,
-                         froz_max=(win.dis_froz_max == -Inf ? nothing : win.dis_froz_max))
-    end
-
-    # Grid dims from the first UNK.
-    ng, _, _ = read_unk(joinpath(dir, @sprintf("UNK%05d.%1d", 1, 1)))
-    ngx, ngy, ngz = ng
-    los = (-(supercell[1] ÷ 2) * ngx, -(supercell[2] ÷ 2) * ngy, -(supercell[3] ÷ 2) * ngz)
-    his = (((supercell[1] + 1) ÷ 2) * ngx - 1, ((supercell[2] + 1) ÷ 2) * ngy - 1,
-           ((supercell[3] + 1) ÷ 2) * ngz - 1)
-    dims = his .- los .+ 1
-    w = zeros(ComplexF64, dims[1], dims[2], dims[3], length(list))
-
+    ng, u = _read_unk_k(dir, 1)
+    los = .-(supercell .÷ 2) .* ng
+    w = zeros(ComplexF64, (supercell .* ng)..., length(list))
     for k in 1:nk
-        ngk, ik, u = read_unk(joinpath(dir, @sprintf("UNK%05d.%1d", k, 1)))
-        (ngk == ng && ik == k) || error("UNK file $k: header mismatch")
-
-        # Gauge contraction c[:, w] = Σ_b [U_opt·U]_{b, list[w]} u[:, b].
-        if result.disentangled
-            keep = findall(i -> wd.nfirstwin[k] <= i < wd.nfirstwin[k] + wd.ndimwin[k],
-                           1:model.num_bands)
-            V = result.dis.Uopt[k] * result.U[:, :, k]     # ndimwin × num_wann
-            c = u[:, keep] * V[:, list]
-        else
-            c = u * result.U[:, list, k]
+        if k > 1
+            ngk, u = _read_unk_k(dir, k)
+            ngk == ng || error("UNK file of k-point $k has grid $ngk, the first one has $ng")
         end
+        rows, V = _bloch_to_wannier(model, result, k)
+        size(u, 2) >= maximum(rows) ||
+            error("UNK file of k-point $k has $(size(u, 2)) bands, band $(maximum(rows)) is needed")
+        ucell = reshape(u[:, rows] * V[:, list], ng..., length(list))
+        _add_bloch_sum!(w, ucell, model.kgrid.frac[k], los, 1 / nk)
+    end
+    foreach(_fix_phase!, eachslice(w; dims=4))
+    return w, ng, los
+end
 
-        kf = model.kgrid.frac[k]
-        phx = [cis(TWOPI * kf[1] * (nxx - 1) / ngx) for nxx in los[1]:his[1]]
-        phy = [cis(TWOPI * kf[2] * (nyy - 1) / ngy) for nyy in los[2]:his[2]]
-        phz = [cis(TWOPI * kf[3] * (nzz - 1) / ngz) for nzz in los[3]:his[3]]
+# Bands (rows) and coefficients V(k) of w̃_n = Σ_b V_bn u_b: V = U for isolated bands, V = U_opt U
+# for a disentangled subspace, whose rows are the bands kept by the outer window.
+function _bloch_to_wannier(model::Model, result::WannierResult, k::Int)
+    U = result.U[:, :, k]
+    result.disentangled || return collect(1:model.num_bands), U
+    return result.dis.window_data.winbands[k], result.dis.Uopt[k] * U
+end
 
-        Threads.@threads for izz in 1:dims[3]
-            nz = mod1(los[3] + izz - 1, ngz)
-            for iyy in 1:dims[2]
-                ny = mod1(los[2] + iyy - 1, ngy)
-                base = (ny - 1) * ngx + (nz - 1) * ngx * ngy
-                for ixx in 1:dims[1]
-                    nx = mod1(los[1] + ixx - 1, ngx)
-                    ph = phx[ixx] * phy[iyy] * phz[izz]
-                    p = nx + base
-                    @inbounds for n in 1:length(list)
-                        w[ixx, iyy, izz, n] += c[p, n] * ph
-                    end
-                end
+function _read_unk_k(dir::AbstractString, k::Int)
+    path = joinpath(dir, @sprintf("UNK%05d.1", k))
+    ng, ik, u = read_unk(path)
+    ik == k || error("$path is for k-point $ik, expected $k")
+    return ng, u
+end
+
+# w[r, n] += scale · e^{ik·r} ucell[r mod cell, n]. The plane wave is a product of one factor
+# per axis, so only 1-D tables of phases are needed.
+function _add_bloch_sum!(w::Array{ComplexF64,4}, ucell::Array{ComplexF64,4},
+                         kfrac::SVector{3,Float64}, los::NTuple{3,Int}, scale::Float64)
+    ng = size(ucell)[1:3]
+    axis = ntuple(d -> los[d]:los[d]+size(w, d)-1, 3)
+    phase = ntuple(d -> [cis(TWOPI * kfrac[d] * (m - 1) / ng[d]) for m in axis[d]], 3)
+    point = ntuple(d -> mod1.(axis[d], ng[d]), 3)          # index inside the unit cell
+    @maybe_threads (size(w, 4) > 1) for n in axes(w, 4)
+        for z in axes(w, 3), y in axes(w, 2)
+            f = scale * phase[2][y] * phase[3][z]
+            cy, cz = point[2][y], point[3][z]
+            @inbounds for x in axes(w, 1)
+                w[x, y, z, n] += f * phase[1][x] * ucell[point[1][x], cy, cz, n]
             end
         end
     end
-    w ./= nk
+    return w
+end
 
-    # Fix each WF's global phase: max-|w| point real positive.
-    for n in 1:length(list)
-        v = @view w[:, :, :, n]
-        wmod = v[argmax(abs2.(v))]
-        v ./= (wmod / abs(wmod))
-    end
-    return w, ng, los
+# Make the value at the point of largest modulus real and positive.
+function _fix_phase!(wn::AbstractArray{ComplexF64,3})
+    peak = wn[argmax(abs2.(wn))]
+    iszero(peak) || (wn .*= conj(peak) / abs(peak))
+    return wn
 end
 
 """

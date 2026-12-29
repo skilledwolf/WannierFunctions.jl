@@ -66,6 +66,37 @@ function _pw_freq_list(raw, prefix, fmax_default)
     return [fmin + (i - 1) * step for i in 1:n]
 end
 
+"""
+Smearing options of a module (`prefix` is e.g. `"dos_"`): each keyword falls back to the global
+one without prefix, then to the default of the user guide. Only Gaussians are implemented.
+"""
+function _pw_smearing(raw, prefix::AbstractString)
+    key(name) = haskey(raw, prefix * name) ? prefix * name : name
+    kind = lowercase(strip(get(raw, key("smr_type"), "gauss")))
+    startswith(kind, "gauss") ||
+        @warn "$(key("smr_type")) = $kind is not implemented: using Gaussian smearing"
+    return (adaptive=_getbool(raw, key("adpt_smr"), true),
+            adpt_fac=_getfloat(raw, key("adpt_smr_fac"), sqrt(2.0)),
+            adpt_max=_getfloat(raw, key("adpt_smr_max"), 1.0),
+            smr_width=_getfloat(raw, key("smr_fixed_en_width"), 0.0))
+end
+
+# Width for the spin Hall term along a path or on a slice. The adaptive width scales with the
+# spacing of a k-mesh, which does not exist here, so only the fixed width applies.
+function _pw_path_width(smr)
+    smr.adaptive && @warn "spin Hall term on a k-path or slice: adaptive smearing is not " *
+        "defined there, using the fixed width of $(smr.smr_width) eV; set kubo_adpt_smr = false " *
+        "and kubo_smr_fixed_en_width to choose it" maxlog = 1
+    return smr.smr_width
+end
+
+"Largest optical frequency by default: up to the top of the frozen window, else all bands."
+function _pw_freq_max(win::WinInput, fermis, eig)
+    win.dis_froz_max != -Inf && !isempty(fermis) &&
+        return win.dis_froz_max - fermis[1] + 2.0 / 3.0
+    return maximum(eig) - minimum(eig) + 2.0 / 3.0
+end
+
 "postw90's kubo_eigval_max default: the frozen-window top + 2/3, else max eigenvalue + 2/3."
 function _pw_eigval_max(raw, win::WinInput, eigmax::Float64)
     haskey(raw, "kubo_eigval_max") && return parse_f64(split(raw["kubo_eigval_max"])[1])
@@ -74,11 +105,10 @@ function _pw_eigval_max(raw, win::WinInput, eigmax::Float64)
 end
 
 # ---------------------------------------------------------------------------
-# writers that had no file counterpart yet (reference formats from berry.F90 /
-# boltzwann.F90 / geninterp.F90)
+# output files
 # ---------------------------------------------------------------------------
 
-"Write `-kubo_S_ab.dat` / `-kubo_A_ab.dat` / `-jdos.dat` (3E16.8 / 2E16.8, berry.F90)."
+"Write `-kubo_S_ab.dat` / `-kubo_A_ab.dat` / `-jdos.dat` (rows of E16.8 numbers)."
 function write_kubo(seedname::AbstractString, res::KuboResult)
     dirs = ("x", "y", "z")
     pairs_S = ((1, 1), (1, 2), (1, 3), (2, 2), (2, 3), (3, 3))
@@ -109,7 +139,7 @@ function write_kubo(seedname::AbstractString, res::KuboResult)
     return seedname
 end
 
-"Write `-ahc-fermiscan.dat` or `-morb-fermiscan.dat` rows `(4(F12.6,1x))` (berry.F90)."
+"Write `-ahc-fermiscan.dat` or `-morb-fermiscan.dat`: Fermi level and x, y, z components."
 function write_fermiscan(path::AbstractString, fermis::Vector{Float64}, vals)
     open(path, "w") do io
         for (i, ef) in enumerate(fermis)
@@ -120,45 +150,41 @@ function write_fermiscan(path::AbstractString, fermis::Vector{Float64}, vals)
 end
 
 """
-Write the BoltzWann output set (`_tdf/_elcond/_sigmas/_seebeck/_kappa.dat`, boltzwann.F90
-headers and G18.10 rows). Component order xx xy yy xz yz zz; Seebeck is the full 3×3.
+    write_boltzwann(seedname, r) -> seedname
+
+Write `_tdf.dat`, `_elcond.dat`, `_sigmas.dat`, `_seebeck.dat` and `_kappa.dat`, rows of G18.10
+numbers. Symmetric tensors are written as xx xy yy xz yz zz, the Seebeck tensor row by row.
 """
 function write_boltzwann(seedname::AbstractString, r::BoltzWannResult)
     voigt = ((1, 1), (1, 2), (2, 2), (1, 3), (2, 3), (3, 3))
+    voigt_names = "xx, xy, yy, xz, yz, zz"
     g(x) = fortran_g(x, 18, 10)
     open(seedname * "_tdf.dat", "w") do io
-        println(io, "# Written by the BoltzWann module of the Wannier90 code.")
-        println(io, "# Transport distribution function (in units of 1/hbar^2 * eV * fs / angstrom)" *
-                    " vs energy in eV")
-        println(io, "# Content of the columns:")
-        println(io, "# Energy TDF_xx TDF_xy TDF_yy TDF_xz TDF_yz TDF_zz")
-        println(io, "#   (if spin decomposition is required, 12 further columns are provided, with the 6")
-        println(io, "#    components of the TDF for the spin up, followed by those for the spin down)")
+        _write_header(io, "Written by WannierFunctions.jl",
+                      "Transport distribution function in the relaxation-time approximation",
+                      "summed over bands and averaged over k-points",
+                      "Energies in eV",
+                      "TDF in eV fs/(hbar^2 Angstrom)",
+                      "Columns: E, " * voigt_names)
         for i in 1:length(r.energies)
             println(io, g(r.energies[i]), (g(r.tdf[c, i]) for c in 1:6)...)
         end
     end
-    blocks = (("_elcond.dat", "# [Electrical conductivity in SI units, i.e. in 1/Ohm/m]",
-               "# Mu(eV) Temp(K) ElCond_xx ElCond_xy ElCond_yy ElCond_xz ElCond_yz ElCond_zz",
-               r.elcond, false),
-              ("_sigmas.dat",
-               "# [(Electrical conductivity * Seebeck coefficient) in SI units, i.e. in Ampere/m/K]",
-               "# Mu(eV) Temp(K) (Sigma*S)_xx (Sigma*S)_xy (Sigma*S)_yy (Sigma*S)_xz (Sigma*S)_yz (Sigma*S)_zz",
-               r.sigmas, false),
-              ("_seebeck.dat", "# [Seebeck coefficient in SI units, i.e. in V/K]",
-               "# Mu(eV) Temp(K) Seebeck_xx Seebeck_xy Seebeck_xz Seebeck_yx Seebeck_yy Seebeck_yz Seebeck_zx Seebeck_zy Seebeck_zz",
-               r.seebeck, true),
-              ("_kappa.dat",
-               "# [K coefficient in SI units, i.e. in W/m/K]\n" *
-               "# [the K coefficient is defined in the documentation, and is an ingredient of\n" *
-               "#  the thermal conductivity. See the docs for further information.]",
-               "# Mu(eV) Temp(K) Kappa_xx Kappa_xy Kappa_yy Kappa_xz Kappa_yz Kappa_zz",
-               r.kappa, false))
-    for (suffix, unitline, colline, arr, full) in blocks
+    mu_T = "Columns: mu (eV), T (K), "
+    blocks = (
+        ("_elcond.dat", ("Electrical conductivity sigma in 1/(Ohm m)", mu_T * voigt_names),
+         r.elcond, false),
+        ("_sigmas.dat", ("sigma*S (conductivity times Seebeck coefficient) in A/(m K)",
+                         mu_T * voigt_names), r.sigmas, false),
+        ("_seebeck.dat", ("Seebeck coefficient S in V/K",
+                          mu_T * "xx, xy, xz, yx, yy, yz, zx, zy, zz"), r.seebeck, true),
+        ("_kappa.dat", ("Transport coefficient K in W/(m K)",
+                        "K is not the full thermal conductivity: the open-circuit",
+                        "correction T S sigma S is not subtracted", mu_T * voigt_names),
+         r.kappa, false))
+    for (suffix, description, arr, full) in blocks
         open(seedname * suffix, "w") do io
-            println(io, "# Written by the BoltzWann module of the Wannier90 code.")
-            println(io, unitline)
-            println(io, colline)
+            _write_header(io, "Written by WannierFunctions.jl", description...)
             for (iμ, μ) in enumerate(r.mus), (iT, T) in enumerate(r.temps)
                 comps = full ? vec(permutedims(arr[:, :, iμ, iT])) :   # row-major: xx xy xz yx …
                         [arr[i, j, iμ, iT] for (i, j) in voigt]
@@ -169,23 +195,29 @@ function write_boltzwann(seedname::AbstractString, r::BoltzWannResult)
     return seedname
 end
 
-"Write `_boltzdos.dat` (fixed-width / unsmeared variant; boltzwann.F90:1180)."
+_write_header(io::IO, lines::AbstractString...) = foreach(l -> println(io, "# ", l), lines)
+
+"""
+    write_boltzdos(seedname, es, dos; smr_width=0.0, adaptive=false, volume) -> seedname
+
+Write `_boltzdos.dat`: energy (eV) and DOS. `adaptive`, `smr_width` (eV) and `volume` (Å³) only
+describe in the header how the DOS was computed.
+"""
 function write_boltzdos(seedname::AbstractString, es::Vector{Float64}, dos::Vector{Float64};
-                        smr_width::Float64=0.0, volume::Float64)
+                        smr_width::Float64=0.0, adaptive::Bool=false,
+                        volume::Float64)
     g(x) = fortran_g(x, 18, 10)
     binwidth = length(es) > 1 ? es[2] - es[1] : 1.0
     open(seedname * "_boltzdos.dat", "w") do io
-        println(io, "# Written by the BoltzWann module of the Wannier90 code.")
-        println(io, "# The first column.")
-        if smr_width / binwidth < 2.0
-            println(io, "# The second column is the unsmeared DOS.")
-        else
-            println(io, "# The second column is the DOS for a fixed smearing of ",
-                    strip(fortran_g(smr_width, 14, 6)), " eV.")
-        end
-        println(io, "# Cell volume (ang^3):  ", fortran_g(volume, 14, 6))   # '(A,1X,G14.6)'
-        println(io, "# Energy(eV) DOS [DOS DOS ...]")
-        for i in 1:length(es)                       # '(1X,2G18.10)'
+        smearing = adaptive ? "adaptive Gaussian width" :
+                   smr_width < 2 * binwidth ? "none (width below two energy steps)" :
+                   "Gaussian of fixed width $smr_width eV"
+        _write_header(io, "Written by WannierFunctions.jl",
+                      "Density of states computed along with the Boltzmann transport",
+                      "Smearing: " * smearing,
+                      @sprintf("Cell volume: %.8f Angstrom^3", volume),
+                      "Columns: E (eV), DOS (states/eV per cell)")
+        for i in 1:length(es)
             println(io, " ", g(es[i]), g(dos[i]))
         end
     end
@@ -234,14 +266,19 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
             return ShcRyooModel(seedname; transl_inv_full=_getbool(raw, "transl_inv_full", false))
         return ShcModel(seedname; kw...)
     end
-    smr_kubo = (adaptive=_getbool(raw, "kubo_adpt_smr", true),
-                adpt_fac=_getfloat(raw, "kubo_adpt_smr_fac", sqrt(2.0)),
-                adpt_max=_getfloat(raw, "kubo_adpt_smr_max", 1.0),
-                smr_width=_getfloat(raw, "kubo_smr_fixed_en_width", 0.0))
+    smr_kubo = _pw_smearing(raw, "kubo_")
+    emax_kubo = _pw_eigval_max(raw, win, eigmax)
+    # components of σ^{spin γ}_{αβ}, spin axis (degrees) and electrons per state
+    shc_dirs = (γ=_getint(raw, "shc_gamma", 3), α=_getint(raw, "shc_alpha", 1),
+                β=_getint(raw, "shc_beta", 2))
+    spin_axis = (polar=_getfloat(raw, "spin_axis_polar", 0.0),
+                 azimuth=_getfloat(raw, "spin_axis_azimuth", 0.0))
+    elec_per_state = _getint(raw, "num_elec_per_state",
+                             _getbool(raw, "spinors", false) ? 1 : 2)
 
     # ---------------- berry ----------------
     if _getbool(raw, "berry", false)
-        # the reference matches berry_task by substring (index()), e.g. "eval_shc" → shc
+        # a task counts wherever its name appears, so "eval_shc" and "ahc+morb" both work
         taskstr = lowercase(get(raw, "berry_task", ""))
         tasks = [t for t in ("ahc", "morb", "kubo", "sc", "shc", "kdotp") if occursin(t, taskstr)]
         if "ahc" in tasks
@@ -273,50 +310,47 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
         end
         if "kubo" in tasks
             isempty(fermis) && error("berry_task=kubo needs fermi_energy")
-            freqs = _pw_freq_list(raw, "kubo", eigmax - minimum(eig))
+            freqs = _pw_freq_list(raw, "kubo", _pw_freq_max(win, fermis, eig))
             res = optical_conductivity(bm(); fermi_energy=fermis[1], kmesh=kmesh_def,
                                        freqs=freqs,
-                                       eigval_max=_pw_eigval_max(raw, win, eigmax), smr_kubo...)
+                                       eigval_max=emax_kubo, smr_kubo...)
             write_kubo(seedname, res)
             say("  * $(seedname)-kubo_S_*.dat / -kubo_A_*.dat / -jdos.dat")
         end
         if "sc" in tasks
             isempty(fermis) && error("berry_task=sc needs fermi_energy")
-            freqs = _pw_freq_list(raw, "kubo", eigmax - minimum(eig))
+            freqs = _pw_freq_list(raw, "kubo", _pw_freq_max(win, fermis, eig))
             sc = shift_current(seedname; fermi_energy=fermis[1], freqs=freqs, kmesh=kmesh_def,
                                phase_conv=_getint(raw, "sc_phase_conv", 1),
                                sc_eta=_getfloat(raw, "sc_eta", 0.04),
                                w_thr=_getfloat(raw, "sc_w_thr", 5.0),
-                               eigval_max=_pw_eigval_max(raw, win, eigmax), smr_kubo...)
+                               eta_corr=_getbool(raw, "sc_use_eta_corr", true),
+                               eigval_max=emax_kubo, smr_kubo...)
             write_shift_current(seedname, freqs, sc)
             say("  * $(seedname)-sc_*.dat")
         end
         if "shc" in tasks
             isempty(fermis) && error("berry_task=shc needs fermi_energy(_min/max)")
             sm = shcmodel()
-            γ = _getint(raw, "shc_gamma", 3)
-            α = _getint(raw, "shc_alpha", 1)
-            β = _getint(raw, "shc_beta", 2)
-            emax = _pw_eigval_max(raw, win, eigmax)
             if _getbool(raw, "tetrahedron_method", false)
                 if _getbool(raw, "shc_freq_scan", false)
-                    freqs = _pw_freq_list(raw, "shc", 8.0)
+                    freqs = _pw_freq_list(raw, "kubo", _pw_freq_max(win, fermis, eig))
                     out = shc_tetra(sm; kmesh=kmesh_def, freqs=freqs, fermi_energy=fermis[1],
-                                    γ=γ, α=α, β=β, eigval_max=emax)
+                                    shc_dirs...)
                     write_shc(seedname * "-shc-freqscan.dat", freqs, out; freq_scan=true)
                 else
                     out = shc_tetra(sm; kmesh=kmesh_def, fermi_energies=fermis,
-                                    γ=γ, α=α, β=β, eigval_max=emax)
+                                    shc_dirs...)
                     write_shc(seedname * "-shc-fermiscan.dat", fermis, out)
                 end
             elseif _getbool(raw, "shc_freq_scan", false)
-                freqs = _pw_freq_list(raw, "shc", 8.0)
+                freqs = _pw_freq_list(raw, "kubo", _pw_freq_max(win, fermis, eig))
                 out = shc_freqscan(sm; freqs=freqs, fermi_energy=fermis[1], kmesh=kmesh_def,
-                                   γ=γ, α=α, β=β, eigval_max=emax, smr_kubo...)
+                                   shc_dirs..., eigval_max=emax_kubo, smr_kubo...)
                 write_shc(seedname * "-shc-freqscan.dat", freqs, out; freq_scan=true)
             else
                 out = shc_fermiscan(sm; fermi_energies=fermis, kmesh=kmesh_def,
-                                    γ=γ, α=α, β=β, eigval_max=emax, smr_kubo...)
+                                    shc_dirs..., eigval_max=emax_kubo, smr_kubo...)
                 write_shc(seedname * "-shc-fermiscan.dat", fermis, out)
             end
             say("  * $(seedname)-shc-*.dat")
@@ -324,7 +358,7 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
         if "kdotp" in tasks
             kp = haskey(raw, "kdotp_kpoint") ? parse_f64.(split(raw["kdotp_kpoint"])) : [0.0, 0.0, 0.0]
             bands = haskey(raw, "kdotp_bands") ?
-                    parse_range_list(replace(strip(raw["kdotp_bands"]), r"\s+" => ",")) :
+                    parse_range_list(raw["kdotp_bands"]) :
                     collect(1:_getint(raw, "kdotp_num_bands", 0))
             res = kdotp(bm(); kpoint=kp, bands=bands)
             write_kdotp(seedname, res)
@@ -334,7 +368,7 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
 
     # ---------------- gyrotropic ----------------
     if _getbool(raw, "gyrotropic", false)
-        # task string may be glued ("-C-dos-D0"); the reference matches by substring
+        # tasks may be written without separators ("-C-dos-D0"), so look for each name
         ts = lowercase(get(raw, "gyrotropic_task", "-d0-dw-c-k-noa-dos"))
         gtasks = Tuple(sym for (key, sym) in (("-d0", :D0), ("-dw", :Dw), ("-c", :C),
                                               ("-k", :K), ("-noa", :NOA), ("-dos", :dos))
@@ -351,15 +385,16 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
         res = gyrotropic(m;
                          tasks=gtasks, fermi_energies=fermis,
                          freqs=_pw_freq_list(raw, "gyrotropic", 0.0),
-                         kmesh=_pw_kmesh(raw, "gyrotropic_kmesh", kmesh_def),
-                         smr_width=_getfloat(raw, "gyrotropic_smr_fixed_en_width", 0.1),
-                         smr_max_arg=_getfloat(raw, "gyrotropic_smr_max_arg", 5.0),
+                         kmesh=_pw_kmesh(raw, "gyrotropic_kmesh", kmesh_glob),
+                         smr_width=_getfloat(raw, "gyrotropic_smr_fixed_en_width",
+                                             _getfloat(raw, "smr_fixed_en_width", 0.1)),
+                         smr_max_arg=_getfloat(raw, "gyrotropic_smr_max_arg",
+                                               _getfloat(raw, "smr_max_arg", 5.0)),
                          box=box, box_corner=corner,
                          degen_thresh=_getfloat(raw, "gyrotropic_degen_thresh", 0.0),
                          eigval_max=_getfloat(raw, "gyrotropic_eigval_max", Inf),
                          band_list=(haskey(raw, "gyrotropic_band_list") ?
-                                    parse_range_list(replace(strip(raw["gyrotropic_band_list"]),
-                                                             r"\s+" => ",")) : nothing))
+                                    parse_range_list(raw["gyrotropic_band_list"]) : nothing))
         write_gyrotropic(seedname, res; tasks=gtasks, spin=isfile(seedname * ".spn"))
         say("  * $(seedname)-gyrotropic-*.dat")
     end
@@ -367,21 +402,18 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
     # ---------------- dos ----------------
     if _getbool(raw, "dos", false)
         emin = _getfloat(raw, "dos_energy_min", minimum(eig) - 0.6667)
-        emax_ = _getfloat(raw, "dos_energy_max", eigmax + 0.6667)
+        emax_ = _getfloat(raw, "dos_energy_max",
+                          (win.dis_froz_max == -Inf ? eigmax : win.dis_froz_max) + 0.6667)
         step = _getfloat(raw, "dos_energy_step", 0.01)
         n = floor(Int, (emax_ - emin) / step + 1e-8) + 1
         es = [emin + (i - 1) * step for i in 1:n]
         spinm = _getbool(raw, "spin_decomp", false) ? SpinModel(seedname) : nothing
         project = haskey(raw, "dos_project") ?
-                  parse_range_list(replace(strip(raw["dos_project"]), r"\s+" => ",")) : nothing
+                  parse_range_list(raw["dos_project"]) : nothing
         out = density_of_states(bm(); energies=es,
-                                kmesh=_pw_kmesh(raw, "dos_kmesh", kmesh_def),
-                                adaptive=_getbool(raw, "dos_adpt_smr", true),
-                                adpt_fac=_getfloat(raw, "dos_adpt_smr_fac", sqrt(2.0)),
-                                adpt_max=_getfloat(raw, "dos_adpt_smr_max", 1.0),
-                                smr_width=_getfloat(raw, "dos_smr_fixed_en_width", 0.0),
-                                spin=spinm, project=project,
-                                elec_per_state=(_getbool(raw, "spinors", false) ? 1 : 2))
+                                kmesh=_pw_kmesh(raw, "dos_kmesh", kmesh_glob),
+                                spin=spinm, project=project, elec_per_state=elec_per_state,
+                                spin_axis..., _pw_smearing(raw, "dos_")...)
         write_dos(seedname * "-dos.dat", out[1], out[2:end]...)
         say("  * $(seedname)-dos.dat")
     end
@@ -395,12 +427,17 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
             filter!(!=(:morb), ktasks0)
         end
         ktasks = Tuple(ktasks0)
-        m = :shc in ktasks ? shcmodel() : (:morb in ktasks ? mm() : bm())
+        colour = Symbol(lowercase(strip(get(raw, "kpath_bands_colour", "none"))))
+        with_shc = :shc in ktasks || colour == :shc
+        m = with_shc ? shcmodel() : (:morb in ktasks ? mm() : bm())
         res = kpath(m;
                     segments=kpath_segments(win),
                     num_points=_getint(raw, "kpath_num_points", 100),
                     tasks=ktasks,
-                    bands_colour=Symbol(lowercase(get(raw, "kpath_bands_colour", "none"))),
+                    bands_colour=colour,
+                    spin=(colour == :spin ? SpinModel(seedname) : nothing),
+                    spin_axis..., shc_dirs..., eigval_max=emax_kubo,
+                    smr_width=(with_shc ? _pw_path_width(smr_kubo) : 0.0),
                     fermi_energy=(isempty(fermis) ? nothing : fermis[1]),
                     curv_unit=Symbol(lowercase(get(raw, "berry_curv_unit", "ang2"))))
         write_kpath(seedname, res)
@@ -426,7 +463,8 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
                              parse_f64.(split(raw["kslice_corner"])) : [0.0, 0.0, 0.0]),
                      b1=parse_f64.(split(raw["kslice_b1"])),
                      b2=parse_f64.(split(raw["kslice_b2"])),
-                     mesh=mesh2, tasks=stasks,
+                     mesh=mesh2, tasks=stasks, shc_dirs..., eigval_max=emax_kubo,
+                     smr_width=(:shc in stasks ? _pw_path_width(smr_kubo) : 0.0),
                      fermi_energy=(isempty(fermis) ? nothing : fermis[1]),
                      curv_unit=Symbol(lowercase(get(raw, "berry_curv_unit", "ang2"))))
         write_kslice(seedname, res.coords, res.bands;
@@ -465,7 +503,7 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
                       tdf_energy_step=_getfloat(raw, "boltz_tdf_energy_step", 0.001),
                       tdf_smr_width=_getfloat(raw, "boltz_tdf_smr_fixed_en_width", 0.0),
                       win=(wmin, wmax),
-                      elec_per_state=(_getbool(raw, "spinors", false) ? 1 : 2))
+                      elec_per_state=elec_per_state)
         write_boltzwann(seedname, r)
         say("  * $(seedname)_tdf/_elcond/_sigmas/_seebeck/_kappa.dat")
         if _getbool(raw, "boltz_calc_also_dos", false)
@@ -474,14 +512,11 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
             step = _getfloat(raw, "boltz_dos_energy_step", 0.001)
             n = floor(Int, (emax_ - emin) / step + 1e-8) + 1
             es = [emin + (i - 1) * step for i in 1:n]
-            smr = _getfloat(raw, "boltz_dos_smr_fixed_en_width", 0.0)
+            smr = _pw_smearing(raw, "boltz_dos_")
             _, d = density_of_states(bm(); energies=es,
-                                     kmesh=_pw_kmesh(raw, "boltz_kmesh", kmesh_def),
-                                     adaptive=_getbool(raw, "boltz_dos_adpt_smr", true),
-                                     adpt_fac=_getfloat(raw, "boltz_dos_adpt_smr_fac", sqrt(2.0)),
-                                     smr_width=smr,
-                                     elec_per_state=(_getbool(raw, "spinors", false) ? 1 : 2))
-            write_boltzdos(seedname, es, d; smr_width=smr,
+                                     kmesh=_pw_kmesh(raw, "boltz_kmesh", kmesh_glob), smr...,
+                                     elec_per_state=elec_per_state)
+            write_boltzdos(seedname, es, d; smr_width=smr.smr_width, adaptive=smr.adaptive,
                            volume=cell_volume(bm().lattice))
             say("  * $(seedname)_boltzdos.dat")
         end
@@ -490,7 +525,8 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
     # ---------------- spin moment ----------------
     if _getbool(raw, "spin_moment", false)
         isempty(fermis) && error("spin_moment needs fermi_energy")
-        r = spin_moment(SpinModel(seedname); fermi_energy=fermis[1], kmesh=kmesh_def)
+        r = spin_moment(SpinModel(seedname); fermi_energy=fermis[1],
+                        kmesh=_pw_kmesh(raw, "spin_kmesh", kmesh_glob))
         say(@sprintf("  Spin moment (μ_B/cell): (%.6f %.6f %.6f)  |S| = %.6f",
                      r.moment..., norm(r.moment)))
     end

@@ -1,25 +1,23 @@
-# Physical constants and tolerances, matched to the reference Wannier90 (src/constants.F90).
 
 """
-Bohr radius in Ångström. The reference Wannier90 defaults to **CODATA2006** (compile flags select
-2010/2018/2022); we match the default so bohr-specified cells reproduce reference output exactly.
+Bohr radius in Ångström (CODATA 2006). The same value as in wannier90.x with default settings, so
+that cells given in Bohr yield the same lengths in the output files.
 """
 const BOHR = 0.52917720859
 
 "2π."
 const TWOPI = 2 * π
 
-# SI / atomic-unit constants (CODATA2006, matching the reference default build's
-# constants.F90). Every response module converts with these — keep them in one place.
+# SI / atomic-unit constants (CODATA 2006, as for the Bohr radius)
 const ELEM_CHARGE_SI = 1.602176487e-19    # C
 const HBAR_SI        = 1.054571628e-34    # J·s
 const ELEC_MASS_SI   = 9.10938215e-31     # kg
 const EPS0_SI        = 8.854187817e-12    # F/m
 const KB_SI          = 1.3806504e-23      # J/K
-const EV_AU          = 3.674932540e-2     # eV → Hartree (constants.F90:178)
-const EV_SECONDS     = 6.582119e-16       # ħ/e in eV·s — CODATA2006 set (7 digits!)
+const EV_AU          = 3.674932540e-2
+const EV_SECONDS     = HBAR_SI / ELEM_CHARGE_SI   # ħ in eV·s
 
-# Default numerical tolerances (mirror Wannier90 defaults).
+# Default numerical tolerances: those the user guide gives for `kmesh_tol` and `conv_tol`.
 const KMESH_TOL_DEFAULT = 1.0e-6      # shell-distance / B1 degeneracy tolerance
 const CONV_TOL_DEFAULT  = 1.0e-10     # spread-convergence tolerance (Ų)
 

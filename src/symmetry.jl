@@ -82,7 +82,7 @@ function _pseudovector_subgroup(bm::BerryModel, sym::SymmetryOps, kmesh::NTuple{
               round(Int, mod(k[3], 1) * n3) % n3)
     w = BerryKWork(num_wann(bm))
     for k in ks
-        Ω[key(k)] = _imf_kdata!(w, _berry_kdata!(w, bm, k), fermi_energy)
+        Ω[key(k)] = _curvature_kdata!(w, _berry_kdata!(w, bm, k), fermi_energy)
     end
     keep = Int[]
     B = bm.lattice.B
@@ -113,6 +113,7 @@ evaluates only the irreducible k-points. `ninfo = (n_irreducible, n_full)`.
 """
 function anomalous_hall_sym(bm::BerryModel, sym::SymmetryOps; fermi_energy::Float64,
                             kmesh::NTuple{3,Int}=(25, 25, 25))
+    _require_connection(bm, "anomalous_hall_sym")
     reps, wts, _ = irreducible_kmesh(kmesh, sym; kaction=:cart, lattice=bm.lattice)
     ng = nsym(sym)
     nktot = prod(kmesh)
@@ -120,7 +121,7 @@ function anomalous_hall_sym(bm::BerryModel, sym::SymmetryOps; fermi_energy::Floa
     per = Vector{SVector{3,Float64}}(undef, length(reps))
     threaded_ksum(
         (st, i) -> begin
-            Ω = _imf_kdata!(st.work, _berry_kdata!(st.work, bm, reps[i]), fermi_energy)
+            Ω = _curvature_kdata!(st.work, _berry_kdata!(st.work, bm, reps[i]), fermi_energy)
             s = zeros(SVector{3,Float64})
             for r in 1:ng
                 R = sym.rot[r]
@@ -178,7 +179,7 @@ function density_of_states_sym(bm::BerryModel, sym::SymmetryOps;
                                adpt_max::Float64=1.0, smr_width::Float64=0.0,
                                elec_per_state::Int=2)
     reps, wts, _ = irreducible_kmesh(kmesh, sym; kaction=:cart, lattice=bm.lattice)
-    es = collect(Float64, energies)
+    es = _uniform_grid(energies)
     nktot = prod(kmesh)
     Δk = kmesh_spacing(bm.lattice, kmesh)
     per = Vector{Vector{Float64}}(undef, length(reps))

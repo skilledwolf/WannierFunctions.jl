@@ -2,8 +2,8 @@
 
 A user-facing guide to the Wannier90-compatible files this package reads and writes. These are
 the standard Wannier90 v3.1.0 formats; your DFT interface (e.g. `pw2wannier90`) produces the
-inputs, and they are consumed here unchanged. For the exhaustive, implementation-grade spec with
-reference source citations, see `docs/reference-notes/file-formats.md`.
+inputs, and they are consumed here unchanged. The Wannier90 user guide
+has the full description.
 
 Throughout: the **seedname** is the common prefix (e.g. `diamond`), so the files are
 `diamond.win`, `diamond.amn`, and so on. Energies are always in **eV**; k-points are always
@@ -154,6 +154,5 @@ Conventions:
 ## A note on `.chk` (checkpoint)
 
 Wannier90's binary `.chk` (and its formatted `.chk.fmt`) is the only **full-precision** carrier
-of the final gauge and overlaps. Round-tripping the `.chk`/`.chk.fmt` with `wannier90.x` is on
-this package's roadmap and is not yet supported; the current pipeline reconstructs everything
-from `.amn/.mmn/.eig` + the localisation it runs itself.
+of the final gauge and overlaps. `read_chk`, `write_chk` and their `_fmt` variants exchange it with
+`wannier90.x` in both directions.

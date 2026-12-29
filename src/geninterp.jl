@@ -106,14 +106,10 @@ function geninterp(bm::BerryModel, seedname::AbstractString; alsofirstder::Bool=
     out = seedname * "_geninterp.dat"
     open(out, "w") do io
         println(io, "# Written by WannierFunctions.jl")
-        println(io, "# Input file comment: ", comment)
-        if alsofirstder
-            println(io, "#  Kpt_idx  K_x (1/ang)       K_y (1/ang)        K_z (1/ang)       " *
-                        "Energy (eV)      EnergyDer_x       EnergyDer_y       EnergyDer_z")
-        else
-            println(io, "#  Kpt_idx  K_x (1/ang)       K_y (1/ang)        K_z (1/ang)       Energy (eV)")
-        end
-        # rows in the reference '(I10,4G18.10)' / '(I10,7G18.10)' formats (geninterp.F90:411)
+        println(io, "# ", comment)
+        columns = ["k index", "kx (1/Ang)", "ky (1/Ang)", "kz (1/Ang)", "E (eV)"]
+        alsofirstder && append!(columns, "dE/d" .* ["kx", "ky", "kz"] .* " (eV Ang)")
+        println(io, "# ", join(columns, " | "))
         g(x) = fortran_g(x, 18, 10)
         w = BerryKWork(num_wann(bm))
         for (i, kf) in enumerate(kpts)

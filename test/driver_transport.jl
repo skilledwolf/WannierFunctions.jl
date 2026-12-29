@@ -51,7 +51,7 @@
         @test_skip false
     end
 
-    # geninterp on silicon (G18.10 rows; line 1 is a date header on the oracle side)
+    # geninterp on silicon (G18.10 rows after three comment lines, whose wording is free)
     gd = joinpath(REFROOT, "testpostw90_si_geninterp")
     if isfile(joinpath(gd, "silicon.eig")) && Sys.which("bunzip2") !== nothing
         tmp = stage_pw(gd, joinpath(pd, "si_geninterp"), ("silicon.eig",),
@@ -59,7 +59,37 @@
         postw90_main(joinpath(tmp, "silicon"); verbose = false)
         @test datdiff(joinpath(tmp, "silicon_geninterp.dat"),
                       joinpath(pd, "si_geninterp", "silicon_geninterp_oracle.dat");
-                      skip = 2, rtol = 1e-8)
+                      skip = 3, rtol = 1e-8)
+    else
+        @test_skip false
+    end
+
+    # BoltzWann files on silicon, with one chemical potential far below all bands (no carriers)
+    bd = joinpath(REFROOT, "testpostw90_boltzwann")
+    if isfile(joinpath(bd, "silicon.eig")) && Sys.which("bunzip2") !== nothing
+        tmp = stage_pw(bd, mktempdir(), ("silicon.eig",), ("silicon.chk.fmt",))
+        txt = read(joinpath(bd, "silicon.win"), String)
+        write(joinpath(tmp, "silicon.win"),
+              replace(txt, r"boltz_mu_min.*" => "boltz_mu_min = -45.", r"boltz_mu_step.*" => "boltz_mu_step = 50"))
+        postw90_main(joinpath(tmp, "silicon"); verbose = false)
+        rows(tag) = [parse.(Float64, split(l)) for l in eachline(joinpath(tmp, "silicon" * tag))
+                     if !startswith(l, "#")]
+        comments(tag) = count(startswith("#"), eachline(joinpath(tmp, "silicon" * tag)))
+        @test comments.(("_tdf.dat", "_elcond.dat", "_sigmas.dat", "_seebeck.dat", "_kappa.dat",
+                         "_boltzdos.dat")) == (6, 3, 3, 3, 5, 5)
+        σref = parse.(Float64, split(last(readlines(joinpath(bd, "benchmark", "silicon_elcond.dat")))))
+        @test rows("_elcond.dat")[2] ≈ σref rtol = 1e-6
+        empty_bands, metal = rows("_seebeck.dat")
+        @test all(iszero, empty_bands[3:end])                    # singular σ: S = 0, no error
+        S = permutedims(reshape(metal[3:end], 3, 3))
+        voigt(r) = [r[3] r[4] r[6]; r[4] r[5] r[7]; r[6] r[7] r[8]]
+        σ, σS = voigt(rows("_elcond.dat")[2]), voigt(rows("_sigmas.dat")[2])
+        @test σ * S ≈ -σS rtol = 1e-7
+        tdf = rows("_tdf.dat")
+        @test tdf[2][1] - tdf[1][1] ≈ 0.001 atol = 1e-8
+        @test tdf[1][1] ≈ minimum(read_eig(joinpath(tmp, "silicon.eig"))) - 0.2 atol = 1e-8
+        # the DOS holds two electrons in each of the eight bands
+        @test sum(r[2] for r in rows("_boltzdos.dat")) * 0.1 ≈ 16 rtol = 1e-8
     else
         @test_skip false
     end
@@ -73,6 +103,70 @@
                       joinpath(pd, "copper_dos", "copper-dos.dat"); rtol = 1e-7)
     else
         @test_skip false
+    end
+
+    # spin-decomposed DOS and spin-coloured bands on Fe, along z and against it
+    sd = joinpath(REFROOT, "testpostw90_fe_dos_spin")
+    if isfile(joinpath(sd, "Fe.chk.fmt.bz2")) && Sys.which("bunzip2") !== nothing
+        tmp = stage_pw(sd, mktempdir(), ("Fe.eig", "Fe.spn", "Fe.win"), ("Fe.chk.fmt",))
+        postw90_main(joinpath(tmp, "Fe"); verbose = false)
+        table(f) = reduce(vcat, [parse.(Float64, split(l))' for l in eachline(f) if !isempty(strip(l))])
+        dos_z = table(joinpath(tmp, "Fe-dos.dat"))
+        @test dos_z ≈ table(joinpath(sd, "benchmark", "Fe-dos.dat")) rtol = 1e-5
+        # the global smearing keywords and the opposite axis: the channels change places
+        txt = replace(read(joinpath(sd, "Fe.win"), String), "dos_adpt_smr" => "adpt_smr",
+                      "dos_smr_fixed_en_width" => "smr_fixed_en_width")
+        write(joinpath(tmp, "Fe.win"), txt * """
+
+            spin_axis_polar = 180.0
+            kpath = true
+            kpath_task = bands
+            kpath_bands_colour = spin
+            kpath_num_points = 4
+            begin kpoint_path
+            G 0.0 0.0 0.0 H 0.5 -0.5 -0.5
+            end kpoint_path
+            """)
+        postw90_main(joinpath(tmp, "Fe"); verbose = false)
+        @test table(joinpath(tmp, "Fe-dos.dat")) ≈ dos_z[:, [1, 2, 4, 3]] rtol = 1e-6
+        bands = table(joinpath(tmp, "Fe-bands.dat"))
+        sm = SpinModel(joinpath(tmp, "Fe"))
+        E, σz = spin_expectation(sm, [0.0, 0.0, 0.0])
+        @test bands[1:5:end, 2] ≈ E rtol = 1e-7
+        @test bands[1:5:end, 3] ≈ -σz atol = 1e-6
+    else
+        @test_skip false
+    end
+
+    # spin Hall term on Pt: coloured bands, along a path and on a slice (fixed width, from .win)
+    for (dir, file) in (("testpostw90_pt_kpathbandsshc", "Pt-bands.dat"),
+                        ("testpostw90_pt_kpathshc", "Pt-shc.dat"),
+                        ("testpostw90_pt_ksliceshc", "Pt-kslice-shc.dat"))
+        pt = joinpath(REFROOT, dir)
+        if isfile(joinpath(pt, "Pt.spn.bz2")) && Sys.which("bunzip2") !== nothing
+            tmp = stage_pw(pt, mktempdir(), ("Pt.eig", "Pt.win"), ("Pt.chk.fmt", "Pt.mmn", "Pt.spn"))
+            postw90_main(joinpath(tmp, "Pt"); verbose = false)
+            ours, ref = joinpath(tmp, file), joinpath(pt, "benchmark", file)
+            # Pt has Kramers doublets: only the colour summed over degenerate bands is defined
+            function coloured_bands(f)
+                t = reduce(vcat, [parse.(Float64, split(l))' for l in eachline(f) if !isempty(strip(l))])
+                E, c = (permutedims(reshape(t[:, i], :, 18)) for i in 2:3)       # band, k
+                sums = [sum(c[m, k] for m in 1:18 if abs(E[m, k] - E[n, k]) < 1e-5)
+                        for n in 1:18, k in axes(E, 2)]
+                return vcat(t[:, 1], vec(E), vec(sums))
+            end
+            values(f) = file == "Pt-bands.dat" ? coloured_bands(f) :
+                        [parse(Float64, t) for l in eachline(f) for t in split(l)]
+            @test maximum(abs, values(ours) - values(ref)) < 1e-5 * maximum(abs, values(ref))
+            if file == "Pt-shc.dat"               # the other two spin-current components are used
+                write(joinpath(tmp, "Pt.win"), replace(read(joinpath(pt, "Pt.win"), String),
+                      r"shc_alpha.*" => "shc_alpha = 2", r"shc_beta.*" => "shc_beta = 1"))
+                postw90_main(joinpath(tmp, "Pt"); verbose = false)
+                @test !isapprox(values(ours), values(ref); rtol = 0.1)
+            end
+        else
+            @test_skip false
+        end
     end
 
     # ahc-fermiscan on Fe (adaptive refinement + Fermi scan)
@@ -136,7 +230,49 @@ end
     end
 end
 
-@testset "Γ-only real-orthogonal parity (wann_main_gamma)" begin
+@testset "ballistic transport of model chains" begin
+    # One orbital per layer, hopping t: ε(k) = ε0 + 2t cos k. Inside the band one channel is open
+    # and the density of states is 1/(π √(4t² − (E−ε0)²)); outside both vanish.
+    ε0, t = 0.3, -0.7
+    H00, H01 = fill(ε0, 1, 1), fill(t, 1, 1)
+    energies, qc, dos = transport_bulk(H00, H01; win_min = -2.0, win_max = 2.0, energy_step = 0.25)
+    @test length(energies) == 17
+    for (e, q, d) in zip(energies, qc, dos)
+        inside = 4t^2 - (e - ε0)^2
+        @test q ≈ (inside > 0) atol = 5e-3                        # broadened by η = 0.5 meV
+        @test d ≈ (inside > 0 ? 1 / (π * sqrt(inside)) : 0.0) atol = 5e-3
+    end
+
+    @test transport_bulk(H00, H01; win_min = 0.0, win_max = 0.3, energy_step = 0.1)[1] ≈ 0:0.1:0.3
+
+    # Coupled orbitals: the transfer matrices solve their equations and decay.
+    H00 = [0.1 0.4 0.0; 0.4 -0.3 0.2; 0.0 0.2 0.5]
+    H01 = [0.6 0.1 0.0; 0.0 0.3 0.2; 0.1 0.0 0.0]
+    z = 0.2 + 0.01im
+    T, Tbar = tran_transfer(H00, H01, z)
+    @test (z * I - H00 - H01 * T) * T ≈ H01' atol = 1e-10
+    @test (z * I - H00 - H01' * Tbar) * Tbar ≈ H01 atol = 1e-10
+    @test maximum(abs, eigvals(T)) < 1 && maximum(abs, eigvals(Tbar)) < 1
+
+    # Layer assembly: two functions 0.5 Å apart in cells of 1 Å; the cutoff keeps |distance| ≤ 1.5.
+    lat = Lattice([5.0 0 0; 0 5.0 0; 0 0 1.0])
+    irvec = [(0, 0, n) for n in -3:3]
+    Hr = ComplexF64[100i + 10j + n for i in 1:2, j in 1:2, n in -3:3]
+    centres = [0.0 0.0; 0.0 0.0; 0.0 0.5]
+    B00, B01, P = transport_from_tb(lat, irvec, Hr, centres, (1, 1, 7);
+                                    fermi_energy = 1.0, dist_cutoff = 1.5)
+    @test P == 2
+    h(n) = [abs(n + (j - i) / 2) <= 1.5 ? 100i + 10j + n : 0 for i in 1:2, j in 1:2]
+    @test B00 == [h(0) h(1); h(-1) h(0)] - I
+    @test B01 == [h(2) zeros(2, 2); h(1) h(2)]
+    @test_throws ErrorException transport_from_tb(lat, irvec, Hr, centres, (1, 1, 7);
+                                                  fermi_energy = 0.0, dist_cutoff = 0.4)
+
+    home = translate_centres_home([5.2 -2.0; 0.0 2.4; 0.9 -0.5], lat, [0.0, 0.0, 0.25])
+    @test home ≈ [0.2 -2.0; 0.0 2.4; -0.1 0.5]
+end
+
+@testset "Γ-only real-orthogonal parity" begin
     # The gamma_only pipeline route: real-orthogonal Jacobi sweeps on the half b-set, with
     # Γ-disentanglement realified for the valcond/na_chain cases. All gauges must be real.
     cases = [
@@ -155,6 +291,21 @@ end
         else
             @test_skip false
         end
+    end
+    # Guides select the periodic image of a centre, also with only three ±b pairs (benzene): guides
+    # one lattice vector away move the centres there and leave spreads and gauge alone.
+    p = joinpath(REFROOT, "testw90_benzene_gamma_val", "benzene")
+    if isfile(p * ".mmn")
+        m = read_model(p)
+        @test m.bvectors.nntot == 6
+        r0 = wannierise(m; algorithm = :gamma)
+        shifted = r0.spread.centres .+ Vector(m.lattice.A[:, 1])
+        r1 = wannierise(m; algorithm = :gamma, guides = shifted)
+        @test r1.spread.centres ≈ shifted atol = 1e-6
+        @test r1.spread.spreads ≈ r0.spread.spreads atol = 1e-6
+        @test r1.U == r0.U
+    else
+        @test_skip false
     end
 end
 

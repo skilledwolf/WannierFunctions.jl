@@ -116,16 +116,32 @@ function hamiltonian_operator(model::Model, result::WannierResult)
     result.eig_interp !== nothing ||
         error("no band energies (.eig) available to build the Hamiltonian operator")
     irvec, ndegen = wigner_seitz(model.lattice, model.kgrid.mp_grid)
-    Hr, _ = build_hr(result.U, result.eig_interp, model.kgrid, irvec)
+    Hr, _ = build_hr(model, result, irvec)
     data = reshape(Hr, size(Hr)..., 1)
     return TBOperator(:hamiltonian, model.lattice, irvec, ndegen, data)
+end
+
+"Add the finite-difference Berry connection A_mn,α(k) (Å) of one k-point to `A[m, n, α]`."
+function _berry_connection!(A, Mrot::Array{ComplexF64,4}, bv::BVectors, k::Int)
+    @inbounds for b in 1:bv.nntot, α in 1:3
+        wbα = bv.wb[b, k] * bv.bvec[α, b, k]
+        for n in axes(Mrot, 2)
+            for m in axes(Mrot, 1)
+                m == n || (A[m, n, α] += im * wbα * Mrot[m, n, b, k])
+            end
+            # On the diagonal i·M̃ is replaced by i·ln M̃, whose real part is the exact
+            # phase: the R = 0 element is then the Wannier centre itself.
+            A[n, n, α] -= wbα * angle(Mrot[n, n, b, k])
+        end
+    end
+    return A
 end
 
 """
     position_operator(model, result) -> TBOperator
 
 The position operator ⟨0m|r|Rn⟩ (3 Cartesian components, Å) from the final-gauge overlap
-matrices, using the finite-difference Berry-connection formula the reference uses in `_tb.dat`:
+matrices, using the finite-difference Berry connection (the form in the `_tb.dat` of wannier90.x):
 off-diagonal `i w_b b M̃_mn` (Wang–Yates–Souza–Vanderbilt PRB 74, 195118 (2006), Eq. 44) and
 diagonal `−w_b b Im ln M̃_nn` (Marzari–Vanderbilt PRB 56, 12847 (1997), Eq. 32), then Fourier
 k→R.
@@ -135,24 +151,9 @@ function position_operator(model::Model, result::WannierResult)
     Mrot = result.Mrot
     nw = size(Mrot, 1)
     nk = nkpt(model.kgrid)
-    # Berry-connection matrix A(k) per component, then generic k→R.
     Ak = zeros(ComplexF64, nw, nw, nk, 3)
-    for k in 1:nk, nn in 1:bv.nntot
-        w = bv.wb[nn, k]
-        b = SVector{3,Float64}(bv.bvec[1, nn, k], bv.bvec[2, nn, k], bv.bvec[3, nn, k])
-        @inbounds for i in 1:nw, j in 1:nw
-            if i == j
-                v = -w * imag(log(Mrot[i, i, nn, k]))
-                for c in 1:3
-                    Ak[i, i, k, c] += v * b[c]
-                end
-            else
-                v = im * w * Mrot[j, i, nn, k]      # element (j,i), matching the reference loop
-                for c in 1:3
-                    Ak[j, i, k, c] += v * b[c]
-                end
-            end
-        end
+    @maybe_threads (nk >= THREAD_MIN) for k in 1:nk
+        _berry_connection!(view(Ak, :, :, k, :), Mrot, bv, k)
     end
     irvec, ndegen = wigner_seitz(model.lattice, model.kgrid.mp_grid)
     data = fourier_to_R(Ak, model.kgrid, irvec)

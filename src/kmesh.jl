@@ -3,29 +3,24 @@
 # The neighbour connectivity (which k-point is k+b, and the reciprocal fold G) is taken from the
 # .mmn file so that the b-vector ordering aligns exactly with the stored overlap matrices. The
 # *weights* are solved here from the B1 completeness relation Σ_b w_b b_α b_β = δ_αβ
-# (Marzari–Vanderbilt, PRB 56, 12847 (1997), Eq. B1), which is the gauge-independent "science"
-# of the k-mesh and must reproduce the reference shell weights.
+# (Marzari–Vanderbilt, PRB 56, 12847 (1997), Eq. B1), for the shells found in the file.
 #
-# Higher-order finite differences (`higher_order_n = N`, Lihm's scheme in the reference's
-# kmesh.F90): the b-vector list consists of N consecutive blocks, block m holding m·b for every
-# first-order b (this is the order pw2wannier90 writes the .mmn in). B1 alone does not fix the
-# weights of parallel shells (w_{2b} = 0 also satisfies it), so the first-order weights are
-# solved from B1 on block 1 and the multiples take the 1D central-difference factors
-# w_{mb} = w_b · (1/m²) Π_{j≠m} j²/(j²−m²), which cancel the O(b²)…O(b^{2N-2}) error terms and
-# preserve the B1 sum (Σ_m m²·fact_m = 1).
+# Higher-order finite differences (`higher_order_n = N`, scheme by J.-M. Lihm) add the multiples
+# 2b, …, N·b of every first-order b. B1 alone does not fix the weights of parallel shells
+# (w_{2b} = 0 also satisfies it), so the first-order weights are solved from B1 and the multiples
+# take the 1D central-difference factors f(m,N) of `_higher_order_factor`, which cancel the
+# O(b²)…O(b^{2N-2}) error terms and preserve the B1 sum (Σ_m m² f(m,N) = 1).
 
 using LinearAlgebra
 using StaticArrays
 
-"Central-difference weight factor for the m-th multiple in an order-N scheme."
-function _higher_order_factor(m::Int, N::Int)
-    fact = 1.0 / m^2
-    for j in 1:N
-        j == m && continue
-        fact *= j^2 / (j^2 - m^2)
-    end
-    return fact
-end
+"""
+Weight of the multiple `m·b` relative to that of `b` in an order-`N` central difference:
+`f(m,N) = (1/m²) ∏_{j≠m} j²/(j²−m²)`. It keeps the b² term, `Σ_m m² f = 1`, and cancels the
+next N−1 even orders, `Σ_m m^{2p} f = 0` for `p = 2, …, N`.
+"""
+_higher_order_factor(m::Int, N::Int) =
+    prod((j^2 / (j^2 - m^2) for j in 1:N if j != m); init=1.0) / m^2
 
 """
 Detect the higher-order structure of the k=1 b-vector list, independent of ordering: each b is
@@ -105,7 +100,7 @@ function build_bvectors(kgrid::KGrid, lattice::Lattice,
 
     # Least-squares solve of the six independent components of the B1 tensor relation on the
     # first-order b's; the multiples carry the fixed central-difference factors, so their
-    # contribution to B1 is folded in through Σ_m m²·fact_m = 1.
+    # contribution to B1 is folded in through Σ_m m² f(m,N) = 1.
     Amat = zeros(6, nsh1)
     for b in 1:nntot
         mult[b] == 1 || continue

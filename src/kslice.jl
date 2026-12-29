@@ -33,6 +33,7 @@ function kslice(m::Union{BerryModel,MorbModel,ShcModel};
     :shc in tasks && !(m isa ShcModel) && error("kslice: shc needs an ShcModel")
 
     bm = m isa BerryModel ? m : m.bm
+    :curv in tasks && _require_connection(bm, "kslice (curv)")
     c = SVector{3,Float64}(corner...)
     v1 = SVector{3,Float64}(b1...)
     v2 = SVector{3,Float64}(b2...)
@@ -73,11 +74,11 @@ function _kslice_kpoint!(bands, curv, morb, shc, p::Int, m, bm::BerryModel,
         bands[:, p] = E
     end
     if morb !== nothing
-        f, g, h = _imfgh_kdata(m, kf, ef, w)
+        f, g, h = _morb_terms_kdata(m, kf, ef, w)
         morb[:, p] = -(g .+ h .- 2.0 * ef .* f) ./ 2.0
         curv !== nothing && (curv[:, p] = -ucnv .* f)
     elseif curv !== nothing
-        curv[:, p] = -ucnv .* _imf_kdata!(w, _berry_kdata!(w, bm, kf), ef)
+        curv[:, p] = -ucnv .* _curvature_kdata!(w, _berry_kdata!(w, bm, kf), ef)
     end
     if shc !== nothing
         E, ω = _shc_k_band(m, kf, 0.0, γ, α, β, false, 0.0, 0.0, smr_width, eigval_max, w)

@@ -4,7 +4,6 @@
 # U (and U_opt + window data when disentangled), the final rotated overlaps M, centres, and
 # spreads. Reading lets us consume an existing Wannier90 run; writing lets `wannier90.x`
 # `restart = plot` (and postw90) consume ours. Record sequence per
-# w90_readwrite_read_chkpt{_header,_matrices} (readwrite.F90:2296-2532); every `write(unit)` is
 # one record framed by int32 byte-length markers (gfortran convention).
 
 "Everything a Wannier90 checkpoint stores."
@@ -164,13 +163,13 @@ function Checkpoint(model::Model, win::WinInput, result::WannierResult)
         dis = result.dis
         wd = dis.window_data
         lwindow = falses(nb, nk) |> Matrix{Bool}
-        for k in 1:nk, i in 1:wd.ndimwin[k]
+        for k in 1:nk, i in 1:wd.num_kept[k]
             lwindow[wd.winbands[k][i], k] = true
         end
-        ndimwin = copy(wd.ndimwin)
+        ndimwin = copy(wd.num_kept)
         uopt = zeros(ComplexF64, nb, nw, nk)
         for k in 1:nk
-            uopt[1:wd.ndimwin[k], :, k] = dis.Uopt[k]   # window-local rows, zero-padded above
+            uopt[1:wd.num_kept[k], :, k] = dis.Uopt[k]   # window-local rows, zero-padded above
         end
         ωI = dis.omega_I
     end
@@ -191,7 +190,6 @@ end
 
 # --- formatted variant (.chk.fmt) — the cross-platform transport format of w90chk2chk.x -------
 # Line-oriented, list-directed: same record sequence as the binary, floats as "re im" pairs,
-# logicals as 0/1 integers (conv_read_chkpt_fmt / conv_write_chkpt_fmt in w90chk2chk.F90).
 
 """
     read_chk_fmt(path) -> Checkpoint

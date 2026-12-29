@@ -1,56 +1,77 @@
-# Wannier interpolation: real-space Hamiltonian H(R) from the wannierised gauge, the
-# Wigner–Seitz R-vector set with degeneracy weights, and band interpolation on a k-path.
-# Conventions follow the reference (hamiltonian.F90); see docs/reference-notes/interpolation.md.
+# Wannier interpolation: the lattice vectors R dual to the k-mesh, H(R), and band energies at
+# arbitrary k from the Fourier sum over R (Souza, Marzari, Vanderbilt, PRB 65, 035109 (2001);
+# minimal-distance images: Pizzi et al., J. Phys.: Condens. Matter 32, 165902 (2020)).
 #
-#   H(k) = U†(k) diag(ε_k) U(k)                    (Wannier-gauge Hamiltonian)
-#   H(R) = (1/N_k) Σ_k e^{-i 2π k·R} H(k)          (stored undivided by ndegen)
-#   H(k') = Σ_R e^{+i 2π k'·R} H(R) / ndegen(R)    (then diagonalise, ascending)
+# A k-mesh N1×N2×N3 only sees R modulo the Born–von Kármán supercell with vectors N_i a_i. Both
+# R sets below therefore ask one question: which images of a vector, under the supercell
+# translations, are the shortest?
 
 using LinearAlgebra
 using StaticArrays
 
 """
+    ShortestImage(lattice, mp_grid)
+
+Search for the shortest images `v + T` of a vector over all supercell translations `T`.
+
+A vector folded to supercell coordinates in [−½, ½]³ is no longer than half the longest body
+diagonal, ρ. A vector of length ≤ ρ has |coordinate i| ≤ ρ|B_i|/2π, with B_i the reciprocal
+vectors of the supercell. The few translations of `steps` thus reach every candidate, for any
+cell shape.
+"""
+struct ShortestImage
+    A::SMatrix{3,3,Float64,9}              # supercell vectors N_i a_i (columns), Å
+    Ainv::SMatrix{3,3,Float64,9}
+    steps::Vector{SVector{3,Int}}          # ascending lexicographic
+end
+
+function ShortestImage(lattice::Lattice, mp_grid::NTuple{3,Int})
+    A = lattice.A * Diagonal(SVector{3,Float64}(mp_grid))
+    Ainv = inv(A)
+    ρ = maximum(norm(A * SVector(1, s, t)) for s in (-1, 1), t in (-1, 1)) / 2
+    reach = ntuple(i -> floor(Int, ρ * norm(Ainv[i, :]) + 0.5 + 1e-6), 3)
+    steps = [SVector(t1, t2, t3) for t1 in -reach[1]:reach[1] for t2 in -reach[2]:reach[2]
+             for t3 in -reach[3]:reach[3]]
+    return ShortestImage(A, Ainv, steps)
+end
+
+"Fold `v` into the supercell: `(w, n)` with `w = v + A·n` and coordinates in [−½, ½]."
+function _fold(s::ShortestImage, v::SVector{3,Float64})
+    n = -round.(Int, s.Ainv * v)
+    return v + s.A * n, n
+end
+
+"""
     wigner_seitz(lattice, mp_grid; ws_search_size=2, tol=1e-5) -> (irvec, ndegen)
 
-Wigner–Seitz lattice vectors (columns of `irvec`, integer) inside the superlattice cell defined
-by `mp_grid`, with degeneracy `ndegen` for boundary points. Enforces the sum rule
-Σ_R 1/ndegen(R) = ∏ mp_grid.
+Lattice vectors R in the Wigner–Seitz cell of the supercell `mp_grid`, in ascending
+lexicographic order, and the number `ndegen` of images equivalent to each (1 inside the cell,
+more on its boundary). `Σ_R 1/ndegen(R)` is the number of k-points.
+
+Squared lengths within `tol`² (Å²) of the shortest count as equal to it. The search is complete
+for every cell, so `ws_search_size` has no effect; it is accepted for compatibility.
 """
 function wigner_seitz(lattice::Lattice, mp_grid::NTuple{3,Int};
-                     ws_search_size::Int=2, tol::Float64=1.0e-5)
-    metric = Matrix(transpose(lattice.A) * lattice.A)   # a_i·a_j
-    t2 = tol^2
-    dist(n) = (v = SVector{3,Float64}(n[1], n[2], n[3]); dot(v, metric * v))
-
-    irvec = NTuple{3,Int}[]
-    ndegen = Int[]
-    rng = -(ws_search_size + 1):(ws_search_size + 1)
-    dists = Float64[]
-    sizehint!(dists, length(rng)^3)
-    for n1 in -ws_search_size*mp_grid[1]:ws_search_size*mp_grid[1],
-        n2 in -ws_search_size*mp_grid[2]:ws_search_size*mp_grid[2],
-        n3 in -ws_search_size*mp_grid[3]:ws_search_size*mp_grid[3]
-
-        dmin = Inf
-        d0 = 0.0
-        deg = 0
-        empty!(dists)
-        for i1 in rng, i2 in rng, i3 in rng
-            d = dist((n1 - i1*mp_grid[1], n2 - i2*mp_grid[2], n3 - i3*mp_grid[3]))
-            push!(dists, d)
-            (i1 == 0 && i2 == 0 && i3 == 0) && (d0 = d)
-            d < dmin && (dmin = d)
+                      ws_search_size::Int=2, tol::Float64=1e-5)
+    images = ShortestImage(lattice, mp_grid)
+    N = SVector(mp_grid)
+    found = Tuple{NTuple{3,Int},Int}[]
+    dist2 = Vector{Float64}(undef, length(images.steps))
+    # One residue class of the mesh at a time: its shortest members are the wanted R.
+    for r3 in 0:N[3]-1, r2 in 0:N[2]-1, r1 in 0:N[1]-1
+        r = SVector(r1, r2, r3)
+        v, n = _fold(images, lattice.A * r)
+        for (i, t) in enumerate(images.steps)
+            dist2[i] = sum(abs2, v + images.A * t)
         end
-        if abs(d0 - dmin) < t2
-            deg = count(d -> abs(d - dmin) < t2, dists)
-            push!(irvec, (n1, n2, n3))
-            push!(ndegen, deg)
+        shortest = minimum(dist2)
+        isclosest = dist2 .< shortest + tol^2
+        for t in images.steps[isclosest]
+            push!(found, (Tuple(r + N .* (n + t)), count(isclosest)))
         end
     end
-
-    sr = sum(1.0 / d for d in ndegen)
-    abs(sr - prod(mp_grid)) < 1e-8 ||
-        error("Wigner–Seitz sum rule failed: Σ 1/ndegen = $sr ≠ ∏ mp_grid = $(prod(mp_grid))")
+    sort!(found)
+    irvec, ndegen = first.(found), last.(found)
     return irvec, ndegen
 end
 
@@ -111,7 +132,7 @@ function generate_kpath(win::WinInput, lattice::Lattice; bands_num_points::Int=1
     isempty(segs) && return (SVector{3,Float64}[], Float64[], String[], Int[])
     seglen = [norm(lattice.B * (s[4] - s[2])) for s in segs]
     base = seglen[1] > 0 ? seglen[1] : 1.0
-    # Fortran `nint` rounds halves away from zero (Julia's default rounds to even).
+    # Halves round up, as in the band files of wannier90.x (Julia's default rounds them to even).
     npts = [max(1, round(Int, bands_num_points * l / base, RoundNearestTiesAway)) for l in seglen]
 
     kpts = SVector{3,Float64}[]; xvals = Float64[]; labels = String[]; lidx = Int[]
@@ -153,76 +174,52 @@ function interpolate_bands(Hr::Array{ComplexF64,3}, irvec::Vector{NTuple{3,Int}}
     return eigs
 end
 
-# ---------------------------------------------------------------------------
-# use_ws_distance: per-Wannier-pair minimal-image improvement (default in the reference).
-# For each pair (i,j) and each R, translate WF j by supercell vectors so it lands in the
-# Wigner–Seitz cell around WF i, giving a pair-specific set of equivalent R-vectors with
-# degeneracy ndeg(i,j,R). Mirrors ws_distance.F90 (R_wz_sc) and plot.F90:786-797.
-# ---------------------------------------------------------------------------
-
-"Place `Rin` (Cartesian) in the Wigner–Seitz cell around the origin; return the equivalent integer
-lattice shifts (multiples of mp_grid) and their degeneracy."
-function _R_wz_sc(Rin::SVector{3,Float64}, lat::Lattice, mp_grid::NTuple{3,Int},
-                 ws_search_size::Int, tol::Float64)
-    Rin_f = lat.A \ Rin
-    mod2 = sum(abs2, Rin)
-    best = (0, 0, 0)
-    rng = -(ws_search_size + 1):(ws_search_size + 1)
-    for i in rng, j in rng, k in rng
-        s = SVector{3,Float64}(i * mp_grid[1], j * mp_grid[2], k * mp_grid[3])
-        R = lat.A * (Rin_f + s)
-        d2 = sum(abs2, R)
-        if d2 < mod2 - 1e-13
-            mod2 = d2
-            best = (i * mp_grid[1], j * mp_grid[2], k * mp_grid[3])
-        end
-    end
-    if mod2 < tol^2
-        return NTuple{3,Int}[best]
-    end
-    Rbz_f = lat.A \ (lat.A * (Rin_f + SVector{3,Float64}(best...)))   # = fractional of R_bz
-    dref = sqrt(mod2)
-    shifts = NTuple{3,Int}[]
-    for i in rng, j in rng, k in rng
-        s = SVector{3,Float64}(i * mp_grid[1], j * mp_grid[2], k * mp_grid[3])
-        R = lat.A * (Rbz_f + s)
-        if abs(sqrt(sum(abs2, R)) - dref) < tol
-            push!(shifts, (best[1] + i * mp_grid[1], best[2] + j * mp_grid[2], best[3] + k * mp_grid[3]))
-        end
-    end
-    return shifts
-end
-
 """
-    ws_translate_dist(irvec, centres, lattice, mp_grid; ws_search_size=2, tol=1e-5) -> irdist
+    ws_translate_dist(irvec, centres, lattice, mp_grid; ws_search_size=2, tol=1e-5) -> closest
 
-For each Wannier pair (i,j) and each R (column of `irvec`), the minimal-image-equivalent integer
-R-vectors. `irdist[i,j,ir]` is a `Vector{NTuple{3,Int}}` of length ndeg(i,j,ir). `centres` is the
-(3 × num_wann) Cartesian Wannier centres.
+Minimal-distance images for each pair of Wannier functions (Pizzi et al. 2020; the keyword
+`use_ws_distance`). `closest[i, j, ir]` lists, in ascending lexicographic order, every `R + T`
+(T a supercell translation, `R = irvec[ir]`) for which function j in cell `R + T` is closest to
+function i in the home cell. `centres` is 3 × num_wann, Cartesian Å.
+
+Distances closer than `tol` (Å) count as equal; a pair at distance zero has one image. The
+search is complete wherever the centres lie, so `ws_search_size` has no effect.
 """
 function ws_translate_dist(irvec::Vector{NTuple{3,Int}}, centres::Matrix{Float64}, lat::Lattice,
-                          mp_grid::NTuple{3,Int}; ws_search_size::Int=2, tol::Float64=1.0e-5)
-    nw = size(centres, 2); nr = length(irvec)
-    irdist = Array{Vector{NTuple{3,Int}}}(undef, nw, nw, nr)
-    for ir in 1:nr
-        Rcart = lat.A * SVector{3,Float64}(irvec[ir]...)
-        for jw in 1:nw, iw in 1:nw
-            v = Rcart + SVector{3,Float64}(centres[:, jw]) - SVector{3,Float64}(centres[:, iw])
-            shifts = _R_wz_sc(v, lat, mp_grid, ws_search_size, tol)
-            irdist[iw, jw, ir] = [(irvec[ir][1] + s[1], irvec[ir][2] + s[2], irvec[ir][3] + s[3])
-                                  for s in shifts]
+                           mp_grid::NTuple{3,Int}; ws_search_size::Int=2, tol::Float64=1e-5)
+    images = ShortestImage(lat, mp_grid)
+    r = [SVector{3,Float64}(c) for c in eachcol(centres)]
+    nw, nr = length(r), length(irvec)
+    closest = Array{Vector{NTuple{3,Int}},3}(undef, nw, nw, nr)
+    @maybe_threads (nr >= THREAD_MIN) for ir in 1:nr
+        R = SVector(irvec[ir])
+        for j in 1:nw, i in 1:nw
+            v, n = _fold(images, r[j] - r[i] + lat.A * R)
+            closest[i, j, ir] = _closest_images(images, v, R + SVector(mp_grid) .* n, mp_grid, tol)
         end
     end
-    return irdist
+    return closest
+end
+
+"Lattice vectors `R + T` whose separation `v + T` is minimal, given the folded separation `v`."
+function _closest_images(images::ShortestImage, v::SVector{3,Float64}, R::SVector{3,Int},
+                         mp_grid::NTuple{3,Int}, tol::Float64)
+    shift(t) = Tuple(R + SVector(mp_grid) .* t)
+    distance2(t) = sum(abs2, v + images.A * t)
+    dmin2, imin = findmin(distance2, images.steps)
+    dmin = sqrt(dmin2)
+    dmin < tol && return [shift(images.steps[imin])]
+    longest2 = (dmin + tol)^2
+    return [shift(t) for t in images.steps if distance2(t) < longest2]
 end
 
 "Interpolated H(k') with the per-pair minimal-image (ws_distance) weighting."
 function interpolate_hk_ws(Hr::Array{ComplexF64,3}, ndegen::Vector{Int},
-                          irdist::Array{Vector{NTuple{3,Int}}}, kfrac::SVector{3,Float64})
-    nw = size(Hr, 1); nr = size(irdist, 3)
+                          closest::Array{Vector{NTuple{3,Int}}}, kfrac::SVector{3,Float64})
+    nw = size(Hr, 1); nr = size(closest, 3)
     H = zeros(ComplexF64, nw, nw)
     for ir in 1:nr, jw in 1:nw, iw in 1:nw
-        dl = irdist[iw, jw, ir]
+        dl = closest[iw, jw, ir]
         nd = length(dl)
         acc = zero(ComplexF64)
         for R in dl
@@ -236,17 +233,17 @@ end
 """
     interpolate_bands_ws(Hr, irvec, ndegen, centres, lattice, mp_grid, kpts) -> eigs
 
-Band interpolation with the `use_ws_distance=.true.` minimal-image improvement (the reference
-default). `centres` are the (3 × num_wann) Cartesian Wannier centres.
+Band interpolation with the `use_ws_distance=.true.` minimal-image improvement (the
+user-guide default). `centres` are the (3 × num_wann) Cartesian Wannier centres.
 """
 function interpolate_bands_ws(Hr::Array{ComplexF64,3}, irvec::Vector{NTuple{3,Int}},
                              ndegen::Vector{Int}, centres::Matrix{Float64}, lattice::Lattice,
                              mp_grid::NTuple{3,Int}, kpts::Vector{SVector{3,Float64}})
-    irdist = ws_translate_dist(irvec, centres, lattice, mp_grid)
+    closest = ws_translate_dist(irvec, centres, lattice, mp_grid)
     nw = size(Hr, 1)
     eigs = Matrix{Float64}(undef, nw, length(kpts))
     @maybe_threads (length(kpts) >= 32) for ik in 1:length(kpts)
-        H = interpolate_hk_ws(Hr, ndegen, irdist, kpts[ik])
+        H = interpolate_hk_ws(Hr, ndegen, closest, kpts[ik])
         eigs[:, ik] = eigvals(Hermitian((H + H') / 2))
     end
     return eigs

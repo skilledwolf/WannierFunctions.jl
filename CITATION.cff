@@ -12,7 +12,7 @@ license: MIT
 repository-code: "https://github.com/skilledwolf/WannierFunctions.jl"
 url: "https://tobiaswolf.net/WannierFunctions.jl/dev/"
 abstract: >
-  A from-scratch Julia implementation of the Wannier90 core: maximally-localised
+  A Julia implementation of the Wannier90 core: maximally-localised
   Wannier functions (Marzari-Vanderbilt localisation, Souza-Marzari-Vanderbilt
   disentanglement) and Wannier interpolation, drop-in compatible with the
   .win/.amn/.mmn/.eig file formats and validated against the reference

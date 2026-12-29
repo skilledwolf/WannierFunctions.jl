@@ -54,7 +54,7 @@ The short version: **they work**. The parser is strict (unknown keywords error w
 did-you-mean; recognised-but-unsupported ones warn once), and the supported set covers the
 wannierise, disentanglement (energy windows, `dis_spheres`, PDWF projectability, symmetry-
 adapted), plotting/output, transport, and all postw90 module keywords. The precise policy,
-keyword semantics matched to the reference source, and the (short) list of behavioural
+keyword semantics, and the (short) list of behavioural
 differences are in [Wannier90 compatibility](wannier90-compat.md).
 
 | You used | Here |
@@ -87,6 +87,6 @@ These reproduce the reference `.wout` numbers to the test-suite tolerances or be
   convention; energies are eV. The bohr constant is the reference default (CODATA2006).
 - **`use_ws_distance` defaults to true** (as in postw90) — mind it when comparing against old
   runs that disabled it.
-- **Γ-only** runs the reference's real-orthogonal algorithm and returns exactly real gauges.
+- **Γ-only** uses Jacobi rotations of a real gauge and returns exactly real gauges.
 - One step further than migration: with DFTK you can skip the file round-trip entirely —
   see [Getting started](getting-started.md), Workflow B.

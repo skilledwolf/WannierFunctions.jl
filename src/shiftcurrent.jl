@@ -1,11 +1,11 @@
-# Shift current σ_abc(0; ω, −ω) by Wannier interpolation (postw90's berry_task = sc;
+# Shift current σ_abc(0; ω, −ω) by Wannier interpolation (the `berry_task = sc` of postw90 input files;
 # Ibañez-Azpiroz–Tsirkin–Souza PRB 97, 245143 (2018) [IATS18], with the finite-η correction of
-# PRB 103, 247101 (2021)). Exact conventions in docs/reference-notes/shift-current.md.
+# PRB 103, 247101 (2021).
 #
 # Per k and ordered band pair (n,m): I_nm(a,bc) = Im[r_mn(b)·r^gen_nm(c;a) + (b↔c)], deposited
 # on the frequency grid with Gaussian deltas δ(E_nm ∓ ω); the generalised derivative r^gen is
-# the 8-term IATS18 Eq. 34 built from A, ∂A, ∂H, ∂²H, the η-regularised (principal-value) and
-# bare D matrices, and band velocities. Result in A/V².
+# built from A, ∂A, ∂H, ∂²H, the η-regularised (principal-value) and bare D matrices, and
+# band velocities. Result in A/V².
 
 using LinearAlgebra
 using StaticArrays
@@ -20,8 +20,7 @@ const BETA_SC = (1, 2, 3, 2, 3, 3)
                   w_thr=5.0, eta_corr=true, adaptive=true, adpt_fac=√2, adpt_max=1.0,
                   smr_width=0.0, eigval_max=Inf) -> (; freqs, sc)
 
-Shift-current tensor on a uniform frequency grid (`freqs` must be uniformly spaced, as the
-reference assumes). `centres` is the 3×nw matrix of Wannier centres (Å, from the checkpoint) —
+Shift-current tensor at the frequencies `freqs` (eV, any list). `centres` is the 3×nw matrix of Wannier centres (Å, from the checkpoint) —
 used by the tight-binding phase convention (`phase_conv = 1`); `phase_conv = 2` is the plain
 Wannier90 convention. `sc` is 3×6×nfreq: `sc[a, bc, :]` = σ_abc with a the current direction
 and bc packing (xx, yy, zz, xy, xz, yz), in A/V².
@@ -63,9 +62,9 @@ function shift_current(seedname::AbstractString; kwargs...)
     return shift_current(BerryModel(seedname), chk.centres; kwargs...)
 end
 
-# Effective R-space operators for the sc interpolation: ws_distance pre-folded onto the
-# expanded minimal-image set (as the reference's operator_wigner_setup does), weights already
-# divided out; TB convention (1) removes each WF's own centre from the R = 0 diagonal of A(R)
+# Effective R-space operators for the sc interpolation: with use_ws_distance H(R) and A(R)
+# are moved onto the expanded minimal-image set (`_scatter_ws`), with the weights already
+# divided out, so that R-derivatives carry the vector of each image; TB convention (1) removes each WF's own centre from the R = 0 diagonal of A(R)
 # and carries τ in the phases, convention (2) sets τ = 0.
 struct _ScOps
     lattice::Lattice
@@ -88,13 +87,13 @@ function _sc_ops(bm::BerryModel, centres::AbstractMatrix, phase_conv::Int)
             @views Ar[:, :, ir, :] .= bm.Ar[:, :, ir, :] ./ bm.ndegen[ir]
         end
     else
-        irvec90, idx90 = _pw90_rset(bm.irvec, bm.wsdist)
-        irvec = irvec90
-        Hr = _scatter_ws(bm.Hr, bm.irvec, bm.ndegen, bm.wsdist, idx90, length(irvec90))
-        Ar = zeros(ComplexF64, nw, nw, length(irvec90), 3)
+        irvec_expanded, slot_of = _expanded_rset(bm.irvec, bm.wsdist)
+        irvec = irvec_expanded
+        Hr = _scatter_ws(bm.Hr, bm.irvec, bm.ndegen, bm.wsdist, slot_of, length(irvec_expanded))
+        Ar = zeros(ComplexF64, nw, nw, length(irvec_expanded), 3)
         for c in 1:3
             Ar[:, :, :, c] = _scatter_ws((@view bm.Ar[:, :, :, c]), bm.irvec, bm.ndegen,
-                                         bm.wsdist, idx90, length(irvec90))
+                                         bm.wsdist, slot_of, length(irvec_expanded))
         end
     end
     Rcart = [bm.lattice.A * SVector{3,Float64}(r...) for r in irvec]
@@ -112,11 +111,11 @@ end
 # Gather all W-gauge k-matrices with the per-pair TB phases: H, ∂H, ∂²H, A, ∂A.
 function _sc_gather(ops::_ScOps, kf::SVector{3,Float64})
     nw = size(ops.Hr, 1)
-    HH = zeros(ComplexF64, nw, nw)
-    HHda = zeros(ComplexF64, nw, nw, 3)
-    HHdadb = zeros(ComplexF64, nw, nw, 3, 3)
-    AA = zeros(ComplexF64, nw, nw, 3)
-    AAda = zeros(ComplexF64, nw, nw, 3, 3)
+    H_w = zeros(ComplexF64, nw, nw)
+    dH_w = zeros(ComplexF64, nw, nw, 3)
+    d2H_w = zeros(ComplexF64, nw, nw, 3, 3)
+    A_w = zeros(ComplexF64, nw, nw, 3)
+    dA_w = zeros(ComplexF64, nw, nw, 3, 3)
     for ir in 1:length(ops.irvec)
         R = SVector{3,Float64}(ops.irvec[ir]...)
         Rc = ops.Rcart[ir]
@@ -126,124 +125,158 @@ function _sc_gather(ops::_ScOps, kf::SVector{3,Float64})
                               kf[2] * (ops.τf[2, j] - ops.τf[2, i]) +
                               kf[3] * (ops.τf[3, j] - ops.τf[3, i])))
             h = ph * ops.Hr[i, j, ir]
-            HH[i, j] += h
+            H_w[i, j] += h
             rc = SVector(Rc[1] + ops.τc[1, j] - ops.τc[1, i],
                          Rc[2] + ops.τc[2, j] - ops.τc[2, i],
                          Rc[3] + ops.τc[3, j] - ops.τc[3, i])
             for a in 1:3
-                HHda[i, j, a] += im * rc[a] * h
+                dH_w[i, j, a] += im * rc[a] * h
                 for c in 1:3
-                    HHdadb[i, j, c, a] -= rc[c] * rc[a] * h
+                    d2H_w[i, j, c, a] -= rc[c] * rc[a] * h
                 end
             end
             for c in 1:3
                 av = ph * ops.Ar[i, j, ir, c]
-                AA[i, j, c] += av
+                A_w[i, j, c] += av
                 for a in 1:3
-                    AAda[i, j, c, a] += im * rc[a] * av
+                    dA_w[i, j, c, a] += im * rc[a] * av
                 end
             end
         end
     end
-    return HH, HHda, HHdadb, AA, AAda
+    return H_w, dH_w, d2H_w, A_w, dA_w
 end
 
-function _sc_kpoint!(out::Array{Float64,3}, ops::_ScOps, kf::SVector{3,Float64},
-                     ω::Vector{Float64}, ef::Float64,
-                     Δk::Float64, sc_eta::Float64, w_thr::Float64, eta_corr::Bool,
-                     adaptive::Bool, adpt_fac::Float64, adpt_max::Float64,
-                     smr_width::Float64, eigval_max::Float64)
-    nw = size(ops.Hr, 1)
-    nfreq = length(ω)
-    HH, HHda, HHdadb, AA, AAda = _sc_gather(ops, kf)
-    F = eigen(Hermitian(HH))
-    E, U = F.values, F.vectors
+# Hamiltonian-gauge matrices at one k for the generalised derivative, direction by direction.
+struct _ScKData
+    E::Vector{Float64}
+    V::Vector{Matrix{ComplexF64}}        # V_a = U†∂_aH U
+    Ā::Vector{Matrix{ComplexF64}}        # U†A_aU
+    D::Vector{Matrix{ComplexF64}}        # bare D_a
+    Dpv::Vector{Matrix{ComplexF64}}      # principal-value D_a (sum over intermediate bands)
+    r::Vector{Matrix{ComplexF64}}        # r_a = Ā_a + i D_a
+end
 
-    Ab = [U' * (@view AA[:, :, c]) * U for c in 1:3]
-    Hdb = [U' * (@view HHda[:, :, a]) * U for a in 1:3]
-    Adab = [U' * (@view AAda[:, :, c, a]) * U for c in 1:3, a in 1:3]
-    Hdadb = [U' * (@view HHdadb[:, :, c, a]) * U for c in 1:3, a in 1:3]
-    dE = [real(Hdb[a][n, n]) for a in 1:3, n in 1:nw]
-    # D matrices: principal-value (sc_eta) and bare (1e-7 degeneracy guard)
-    Dh = [zeros(ComplexF64, nw, nw) for _ in 1:3]
-    Dh0 = [zeros(ComplexF64, nw, nw) for _ in 1:3]
-    for a in 1:3, m in 1:nw, n in 1:nw
-        n == m && continue
-        ΔE = E[m] - E[n]
-        Dh[a][n, m] = Hdb[a][n, m] * ΔE / (ΔE^2 + sc_eta^2)
-        abs(ΔE) >= 1e-7 && (Dh0[a][n, m] = Hdb[a][n, m] / ΔE)
-    end
-    occ = Float64.(E .< ef)
+function _sc_kdata(E, U, dH_w, A_w, sc_eta::Float64)
+    V = [U' * (@view dH_w[:, :, a]) * U for a in 1:3]
+    Ā = [U' * (@view A_w[:, :, a]) * U for a in 1:3]
+    D = [_interband_d!(similar(V[a]), V[a], E) for a in 1:3]
+    Dpv = [[n == m ? zero(ComplexF64) :
+            V[a][n, m] * (E[m] - E[n]) / ((E[m] - E[n])^2 + sc_eta^2)
+            for n in eachindex(E), m in eachindex(E)] for a in 1:3]
+    return _ScKData(E, V, Ā, D, Dpv, [Ā[a] .+ im .* D[a] for a in 1:3])
+end
 
-    wmin, wmax = ω[1], ω[end]
-    wstep = length(ω) > 1 ? ω[2] - ω[1] : 1.0
-    Inm = zeros(3, 6)
-    genr = zeros(ComplexF64, 3)
-    for m in 1:nw, n in 1:nw
-        n == m && continue
-        (E[m] > eigval_max || E[n] > eigval_max) && continue
-        occ_fac = occ[n] - occ[m]
-        abs(occ_fac) < 1e-10 && continue
-        η = adaptive ?
-            min(adpt_fac * norm(SVector(dE[1, m] - dE[1, n], dE[2, m] - dE[2, n],
-                                        dE[3, m] - dE[3, n])) * Δk, adpt_max) : smr_width
-        Enm = E[n] - E[m]
-        thr = w_thr * η
-        ((Enm + thr < wmin || Enm - thr > wmax) &&
-         (-Enm + thr < wmin || -Enm - thr > wmax)) && continue
-
-        for a in 1:3
-            for c in 1:3
-                # sums over p ∉ {n, m} (IATS18 Eqs. 30/32)
-                sAD = -Ab[c][n, n] * Dh[a][n, m] + Dh[a][n, m] * Ab[c][m, m]
-                sHD = -Hdb[c][n, n] * Dh[a][n, m] + Dh[a][n, m] * Hdb[c][m, m]
-                for p in 1:nw
-                    sAD += Ab[c][n, p] * Dh[a][p, m] - Dh[a][n, p] * Ab[c][p, m]
-                    sHD += Hdb[c][n, p] * Dh[a][p, m] - Dh[a][n, p] * Hdb[c][p, m]
-                end
-                g = Adab[c, a][n, m] +
-                    (Ab[c][n, n] - Ab[c][m, m]) * Dh0[a][n, m] +
-                    (Ab[a][n, n] - Ab[a][m, m]) * Dh0[c][n, m] -
-                    im * Ab[c][n, m] * (Ab[a][n, n] - Ab[a][m, m]) +
-                    sAD +
-                    im * (Hdadb[c, a][n, m] + sHD +
-                          Dh0[c][n, m] * (dE[a, n] - dE[a, m]) +
-                          Dh0[a][n, m] * (dE[c, n] - dE[c, m])) / (E[m] - E[n])
-                if eta_corr
-                    for p in 1:nw
-                        (p == n || p == m) && continue
-                        g -= sc_eta^2 / ((E[p] - E[m])^2 + sc_eta^2) / (E[n] - E[m]) *
-                             (Ab[c][n, p] * Hdb[a][p, m] -
-                              (Hdb[c][n, p] + im * (E[n] - E[p]) * Ab[c][n, p]) * Ab[a][p, m])
-                        g += sc_eta^2 / ((E[n] - E[p])^2 + sc_eta^2) / (E[n] - E[m]) *
-                             (Hdb[a][n, p] * Ab[c][p, m] -
-                              Ab[a][n, p] * (Hdb[c][p, m] + im * (E[p] - E[m]) * Ab[c][p, m]))
-                    end
-                end
-                genr[c] = g
-            end
-            for bc in 1:6
-                b, c = ALPHA_SC[bc], BETA_SC[bc]
-                rb = Ab[b][m, n] + im * Dh0[b][m, n]
-                rc = Ab[c][m, n] + im * Dh0[c][m, n]
-                Inm[a, bc] = imag(rb * genr[c] + rc * genr[b])
-            end
-        end
-
-        # deposit on the ω grid: δ(ω − E_nm) and δ(ω − E_mn), int()-truncated windows
-        for s in (1.0, -1.0)
-            Es = s * Enm
-            istart = max(trunc(Int, (Es - thr - wmin) / wstep + 1), 1)
-            iend = min(trunc(Int, (Es + thr - wmin) / wstep + 1), nfreq)
-            for i in istart:iend
-                δ = _w0gauss((ω[i] - Es) / η) / η
-                for bc in 1:6, a in 1:3
-                    out[a, bc, i] += occ_fac * Inm[a, bc] * δ
-                end
-            end
-        end
+# ∂_a(U†OU) = U†(∂_aO)U + Ō D_a − D_a Ō. In the two sums over the intermediate band p the
+# principal-value D is used for p ∉ {n, m} and the bare D for p = n or m, i.e.
+#   [Ō D_a − D_a Ō]_nm = [Ō Dpv − Dpv Ō]_nm + (Ō_nn − Ō_mm)(D_a − Dpv)_nm .
+function _sc_rotated_derivative(dO::Matrix{ComplexF64}, Ō::Matrix{ComplexF64},
+                                D::Matrix{ComplexF64}, Dpv::Matrix{ComplexF64})
+    out = dO .+ Ō * Dpv .- Dpv * Ō
+    @inbounds for m in axes(out, 2), n in axes(out, 1)
+        out[n, m] += (Ō[n, n] - Ō[m, m]) * (D[n, m] - Dpv[n, m])
     end
     return out
+end
+
+# Generalised derivative R_ca[n,m] = ∂_a r_c[n,m] − i (Ā_a[n,n] − Ā_a[m,m]) r_c[n,m], n ≠ m, with
+#   ∂_a r_c = ∂_a Ā_c + i ∂_a D_c,
+#   ∂_a D_c[n,m] = { [∂_a V_c]_nm + D_c[n,m] (v_{a,n} − v_{a,m}) } / (E_m − E_n).
+function _sc_gen_derivative(kd::_ScKData, dAca::Matrix{ComplexF64}, dVca::Matrix{ComplexF64},
+                            c::Int, a::Int)
+    E = kd.E
+    dĀ = _sc_rotated_derivative(dAca, kd.Ā[c], kd.D[a], kd.Dpv[a])
+    dV = _sc_rotated_derivative(dVca, kd.V[c], kd.D[a], kd.Dpv[a])
+    R = zeros(ComplexF64, length(E), length(E))
+    @inbounds for m in eachindex(E), n in eachindex(E)
+        gap = E[m] - E[n]
+        abs(gap) > DEGENERATE_GAP || continue
+        dD = (dV[n, m] + kd.D[c][n, m] * real(kd.V[a][n, n] - kd.V[a][m, m])) / gap
+        R[n, m] = dĀ[n, m] + im * dD - im * (kd.Ā[a][n, n] - kd.Ā[a][m, m]) * kd.r[c][n, m]
+    end
+    return R
+end
+
+# Finite-η correction (PRB 103, 247101): with W_c[x,y] = V_c[x,y] − i (E_y − E_x) Ā_c[x,y] and
+# L(g) = η²/(g² + η²), add to R_ca[n,m]
+#   (1/E_nm) Σ_{p ≠ n,m} { L(E_n − E_p) (V_a[n,p] Ā_c[p,m] − Ā_a[n,p] W_c[p,m])
+#                        − L(E_p − E_m) (Ā_c[n,p] V_a[p,m] − W_c[n,p] Ā_a[p,m]) } .
+function _sc_add_eta_correction!(R::Matrix{ComplexF64}, kd::_ScKData, c::Int, a::Int,
+                                 sc_eta::Float64)
+    E = kd.E
+    lorentz(n, m) = sc_eta^2 / ((E[n] - E[m])^2 + sc_eta^2)
+    offdiag(n, m) = n == m ? 0.0 : lorentz(n, m)
+    W = [kd.V[c][n, m] - im * (E[m] - E[n]) * kd.Ā[c][n, m] for n in eachindex(E), m in eachindex(E)]
+    VL = [offdiag(n, m) * kd.V[a][n, m] for n in eachindex(E), m in eachindex(E)]
+    ĀL = [offdiag(n, m) * kd.Ā[a][n, m] for n in eachindex(E), m in eachindex(E)]
+    # all intermediate bands p; the zero diagonal of VL, ĀL removes p = n (first) and p = m (second)
+    S = VL * kd.Ā[c] .- ĀL * W .- kd.Ā[c] * VL .+ W * ĀL
+    @inbounds for m in eachindex(E), n in eachindex(E)
+        abs(E[n] - E[m]) > DEGENERATE_GAP || continue
+        # remaining excluded terms: p = m in the first sum, p = n in the second
+        first_m = VL[n, m] * kd.Ā[c][m, m] - ĀL[n, m] * W[m, m]
+        second_n = kd.Ā[c][n, n] * VL[n, m] - W[n, n] * ĀL[n, m]
+        R[n, m] += (S[n, m] - first_m + second_n) / (E[n] - E[m])
+    end
+    return R
+end
+
+"""
+    _sc_k_matrices(ops, kf, sc_eta, eta_corr) -> (; E, dE, r, R, U)
+
+Hamiltonian-gauge matrices at one k: energies, band velocities `dE[c, n]`, interband position
+`r[c]`, generalised derivative `R[c, a]` and the eigenvectors `U` they refer to.
+"""
+function _sc_k_matrices(ops::_ScOps, kf::SVector{3,Float64}, sc_eta::Float64, eta_corr::Bool)
+    H_w, dH_w, d2H_w, A_w, dA_w = _sc_gather(ops, kf)
+    F = eigen!(Hermitian((H_w .+ H_w') ./ 2))
+    E, U = F.values, F.vectors
+    kd = _sc_kdata(E, U, dH_w, A_w, sc_eta)
+    dE = [real(kd.V[c][n, n]) for c in 1:3, n in eachindex(E)]
+    R = Matrix{Matrix{ComplexF64}}(undef, 3, 3)
+    for a in 1:3, c in 1:3
+        R[c, a] = _sc_gen_derivative(kd, U' * (@view dA_w[:, :, c, a]) * U,
+                                     U' * (@view d2H_w[:, :, c, a]) * U, c, a)
+        eta_corr && _sc_add_eta_correction!(R[c, a], kd, c, a, sc_eta)
+    end
+    return (; E, dE, r=kd.r, R, U)
+end
+
+"""
+Per-k body of [`shift_current`](@ref): for band pairs with f_n ≠ f_m, E_nm = E_n − E_m,
+
+    out[a, bc, ω] += (f_n − f_m) Im[r_b[m,n] R_ca[n,m] + r_c[m,n] R_ba[n,m]] [δ(ω − E_nm) + δ(ω + E_nm)]
+
+(IATS18), δ a Gaussian of the pair width; terms further than `w_thr` widths from a grid
+frequency are dropped.
+"""
+function _sc_kpoint!(out::Array{Float64,3}, ops::_ScOps, kf::SVector{3,Float64},
+                     ω::Vector{Float64}, ef::Float64, Δk::Float64, sc_eta::Float64,
+                     w_thr::Float64, eta_corr::Bool, adaptive::Bool, adpt_fac::Float64,
+                     adpt_max::Float64, smr_width::Float64, eigval_max::Float64)
+    E, dE, r, R = _sc_k_matrices(ops, kf, sc_eta, eta_corr)
+    for m in eachindex(E), n in eachindex(E)
+        occ = (E[n] < ef) - (E[m] < ef)
+        (occ != 0 && E[n] <= eigval_max && E[m] <= eigval_max) || continue
+        η = _pair_width(dE, n, m, Δk, adaptive, adpt_fac, adpt_max, smr_width)
+        η > 0 || continue
+        _sc_add_pair!(out, r, R, n, m, occ, E[n] - E[m], η, w_thr, ω)
+    end
+    return nothing
+end
+
+function _sc_add_pair!(out::Array{Float64,3}, r, R, n::Int, m::Int, occ::Int, Enm::Float64,
+                       η::Float64, w_thr::Float64, ω::Vector{Float64})
+    for (iw, w) in enumerate(ω)
+        (abs(w - Enm) < w_thr * η || abs(w + Enm) < w_thr * η) || continue
+        δs = _gauss_delta(w - Enm, η) + _gauss_delta(w + Enm, η)
+        for bc in 1:6, a in 1:3
+            b, c = ALPHA_SC[bc], BETA_SC[bc]
+            out[a, bc, iw] += occ * δs *
+                              imag(r[b][m, n] * R[c, a][n, m] + r[c][m, n] * R[b, a][n, m])
+        end
+    end
+    return nothing
 end
 
 """

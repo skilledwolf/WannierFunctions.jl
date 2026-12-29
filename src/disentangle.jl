@@ -1,322 +1,363 @@
-# Disentanglement — Souza–Marzari–Vanderbilt subspace selection (PRB 65, 035109 (2001)).
+# Disentanglement of entangled bands (Souza, Marzari, Vanderbilt, PRB 65, 035109 (2001), "SMV01").
 #
-# For num_bands > num_wann, pick a num_wann-dimensional subspace at every k that minimises the
-# gauge-invariant spread Ω_I. Produces, per k, a rectangular embedding U_opt (ndimwin × num_wann)
-# and hands off num_wann×num_wann overlaps + an initial square gauge to the MV localisation.
-# Conventions follow src/disentangle.F90; see docs/reference-notes/disentanglement.md.
+# At each k the bands kept by the energy or projectability windows span an n(k)-dimensional space.
+# In it we look for the num_wann-dimensional subspace, with orthonormal basis V(k), that contains
+# the frozen bands and minimises the gauge-invariant spread
 #
-# Ragged storage: the outer-window dimension ndimwin varies per k, so per-k quantities are held as
-# Vectors of Matrices rather than dense 4-D arrays.
+#   Ω_I[V] = (1/N_k) Σ_k Σ_b w_b [N_w − Σ_mn |(V(k)† M(k,b) V(k+b))_mn|²]
+#          = N_w Σ_b w_b − (1/N_k) Σ_k tr(V(k)† Z(k) V(k)),
+#   Z(k)   = Σ_b w_b X X†,   X = M(k,b) V(k+b).
+#
+# Z(k) over all kept bands is therefore the only quantity an iteration needs: its non-frozen block
+# has the new V(k) as leading eigenvectors, and its trace over V(k) gives Ω_I.
 
 using LinearAlgebra
 using StaticArrays
 
-"Per-k energy-window bookkeeping (all indices window-local unless noted)."
+# ---------------------------------------------------------------------------
+# Windows
+# ---------------------------------------------------------------------------
+
+"""
+Which bands take part at each k-point. "Kept" bands are numbered by position 1…`num_kept[k]` in
+`winbands[k]`; that list may have gaps when bands are chosen by projectability.
+"""
 struct WindowData
-    nfirstwin::Vector{Int}          # global band index of window bottom (imin), per k
-    ndimwin::Vector{Int}            # window dimension, per k
-    ndimfroz::Vector{Int}           # number of frozen bands, per k
-    indxfroz::Vector{Vector{Int}}   # window-local indices of frozen bands, per k
-    indxnfroz::Vector{Vector{Int}}  # window-local indices of non-frozen bands, per k
-    lfrozen::Vector{Vector{Bool}}   # frozen mask (length ndimwin), per k
-    frozen::Bool                    # any frozen states anywhere
-    winbands::Vector{Vector{Int}}   # absolute band indices in the window, per k (length ndimwin)
+    first_band::Vector{Int}            # absolute index of the lowest kept band
+    num_kept::Vector{Int}              # number of kept bands
+    num_frozen::Vector{Int}            # number of frozen bands
+    frozen_rows::Vector{Vector{Int}}   # positions of the frozen bands among the kept ones
+    free_rows::Vector{Vector{Int}}     # positions of the other kept bands
+    is_frozen::Vector{Vector{Bool}}    # frozen mask over the kept bands
+    has_frozen::Bool                   # whether the calculation uses frozen bands
+    winbands::Vector{Vector{Int}}      # absolute indices of the kept bands, ascending
 end
-# Contiguous-window compat constructor: winbands = nfirstwin : nfirstwin+ndimwin-1
-WindowData(nfirstwin, ndimwin, ndimfroz, indxfroz, indxnfroz, lfrozen, frozen) =
-    WindowData(nfirstwin, ndimwin, ndimfroz, indxfroz, indxnfroz, lfrozen, frozen,
-               [collect(nfirstwin[k]:nfirstwin[k]+ndimwin[k]-1) for k in 1:length(nfirstwin)])
+
+"Windows whose kept bands are contiguous, starting at `first_band[k]`."
+WindowData(first_band, num_kept, num_frozen, frozen_rows, free_rows, is_frozen, has_frozen) =
+    WindowData(first_band, num_kept, num_frozen, frozen_rows, free_rows, is_frozen, has_frozen,
+               [collect(range(first; length)) for (first, length) in zip(first_band, num_kept)])
+
+"Windows from the kept bands and their frozen mask; checks that `num_wann` functions fit."
+function WindowData(winbands::Vector{Vector{Int}}, is_frozen::Vector{Vector{Bool}},
+                    has_frozen::Bool, num_wann::Int)
+    for (k, (bands, mask)) in enumerate(zip(winbands, is_frozen))
+        length(bands) >= num_wann ||
+            error("disentangle: only $(length(bands)) bands in the outer window at k-point $k, " *
+                  "fewer than num_wann = $num_wann")
+        count(mask) <= num_wann ||
+            error("disentangle: $(count(mask)) frozen bands at k-point $k, " *
+                  "more than num_wann = $num_wann")
+    end
+    return WindowData(first.(winbands), length.(winbands), count.(is_frozen), findall.(is_frozen),
+                      [findall(!, mask) for mask in is_frozen], is_frozen, has_frozen, winbands)
+end
+
+"Test for the frozen energy window; no band passes without an upper edge."
+_in_frozen_window(froz_min, froz_max) = ε -> froz_max !== nothing && froz_min <= ε <= froz_max
 
 """
-    dis_windows(eig, num_wann; win_min=-Inf, win_max=Inf, froz_min=-Inf, froz_max=nothing)
-        -> WindowData
+    energy_windows(eig, num_wann; win_min, win_max, froz_min, froz_max, spheres, kfrac, recip,
+                sphere_first_wann) -> WindowData
 
-Select the outer (`win_min`/`win_max`) and frozen (`froz_min`/`froz_max`) energy windows per
-k-point (all in eV). A frozen window exists iff `froz_max !== nothing`. Assumes `eig[:,k]`
-ascending.
+Keep the bands inside the outer window `[win_min, win_max]` and freeze those inside
+`[froz_min, froz_max]` (SMV01 Sec. III; no frozen bands if `froz_max` is `nothing`).
+
+`spheres` is a list of `(centre, radius)`, fractional and Å⁻¹. Disentanglement then acts only
+at k-points inside a sphere (or a periodic image). Elsewhere the `num_wann` bands from
+`sphere_first_wann` on are kept, whatever their energy. `kfrac` and `recip` (columns b_i) are
+needed for this test.
 """
-function dis_windows(eig::Matrix{Float64}, num_wann::Int;
+function energy_windows(eig::Matrix{Float64}, num_wann::Int;
                      win_min::Float64=-Inf, win_max::Float64=Inf,
                      froz_min::Float64=-Inf, froz_max::Union{Nothing,Float64}=nothing,
-                     spheres::Union{Nothing,Vector{<:Tuple}}=nothing,
-                     kfrac::Union{Nothing,Vector}=nothing,
-                     recip::Union{Nothing,AbstractMatrix}=nothing,
-                     sphere_first_wann::Int=1)
-    nb, nk = size(eig)
-    frozen = froz_max !== nothing
-    nfirstwin = zeros(Int, nk); ndimwin = zeros(Int, nk); ndimfroz = zeros(Int, nk)
-    indxfroz = [Int[] for _ in 1:nk]
-    indxnfroz = [Int[] for _ in 1:nk]
-    lfrozen = [Bool[] for _ in 1:nk]
-    winbands = [Int[] for _ in 1:nk]
-    for k in 1:nk
-        e = @view eig[:, k]
-        imin = findfirst(i -> e[i] >= win_min && e[i] <= win_max, 1:nb)
-        imax = findlast(i -> e[i] <= win_max && e[i] >= win_min, 1:nb)
-        (imin === nothing || imax === nothing) && error("empty outer window at k=$k")
-        # dis_spheres: outside every sphere, replace the window with the fixed absolute band
-        # range [first_wann, first_wann+num_wann-1] (no disentanglement freedom).
-        if spheres !== nothing && !_in_any_sphere(kfrac[k], spheres, recip)
-            imin = sphere_first_wann
-            imax = sphere_first_wann + num_wann - 1
-        end
-        nd = imax - imin + 1
-        nd >= num_wann || error("ndimwin ($nd) < num_wann ($num_wann) at k=$k")
-        nfirstwin[k] = imin; ndimwin[k] = nd
-        winbands[k] = collect(imin:imax)
-        lf = falses(nd)
-        if frozen
-            for i in imin:imax
-                (e[i] >= froz_min && e[i] <= froz_max) && (lf[i-imin+1] = true)
-            end
-        end
-        nf = count(lf)
-        nf <= num_wann || error("ndimfroz ($nf) > num_wann at k=$k")
-        ndimfroz[k] = nf
-        indxfroz[k] = findall(lf)
-        indxnfroz[k] = findall(.!lf)
-        lfrozen[k] = lf
+                     spheres=nothing, kfrac=nothing, recip=nothing, sphere_first_wann::Int=1)
+    num_bands, nk = size(eig)
+    in_frozen = _in_frozen_window(froz_min, froz_max)
+    outside = sphere_first_wann:sphere_first_wann+num_wann-1
+    spheres === nothing || issubset(outside, 1:num_bands) ||
+        error("disentangle: bands $outside kept outside dis_spheres exceed 1:$num_bands")
+    winbands = map(1:nk) do k
+        spheres === nothing || _in_any_sphere(kfrac[k], spheres, recip) || return collect(outside)
+        bands = findall(ε -> win_min <= ε <= win_max, @view eig[:, k])
+        isempty(bands) && error("disentangle: no band in [$win_min, $win_max] eV at k-point $k")
+        return bands
     end
-    return WindowData(nfirstwin, ndimwin, ndimfroz, indxfroz, indxnfroz, lfrozen, frozen, winbands)
+    is_frozen = [Bool[in_frozen(eig[n, k]) for n in winbands[k]] for k in 1:nk]
+    return WindowData(winbands, is_frozen, froz_max !== nothing, num_wann)
+end
+
+"Whether k-point `kf`, or a periodic image of it, lies strictly inside one of the `spheres`."
+_in_any_sphere(kf, spheres, recip)::Bool = any(spheres) do (centre, radius)
+    Δ = kf - SVector{3,Float64}(centre...)
+    norm(recip * (Δ - round.(Δ))) < radius
 end
 
 """
-    dis_windows_proj(eig, A, num_wann; win_min, win_max, froz_min=-Inf, froz_max=nothing,
-                     proj_min, proj_max) -> WindowData
+    projectability_windows(eig, A, num_wann; win_min, win_max, froz_min, froz_max, proj_min,
+                     proj_max) -> WindowData
 
-PDWF (projectability-disentangled) window selection (Qiao–Pizzi–Marzari 2023): partition the
-bands inside the outer energy window by projectability `p_nk = Σ_w |A_nw(k)|²`. States with
-`p ≥ proj_max` (or in the energy frozen window, if given) are frozen; `proj_min ≤ p < proj_max`
-are the disentanglement pool; `p < proj_min` are discarded from the window entirely (so the
-window is generally non-contiguous). Expects (quasi-)orthonormal `.amn` columns (0 ≤ p ≤ 1).
+Windows from the projectabilities `p_n(k) = Σ_w |A_nw(k)|²` (Qiao, Pizzi, Marzari, npj Comput.
+Mater. 9, 208 (2023)). Among the bands in `[win_min, win_max]`, those with `p ≥ proj_max` or
+inside the frozen window (if given) are frozen, and those with `p < proj_min` are dropped.
 """
-function dis_windows_proj(eig::Matrix{Float64}, A::Array{ComplexF64,3}, num_wann::Int;
+function projectability_windows(eig::Matrix{Float64}, A::Array{ComplexF64,3}, num_wann::Int;
                           win_min::Float64=-Inf, win_max::Float64=Inf,
                           froz_min::Float64=-Inf, froz_max::Union{Nothing,Float64}=nothing,
                           proj_min::Float64=0.0, proj_max::Float64=1.0)
-    nb, nk = size(eig)
-    frozen = froz_max !== nothing
-    nfirstwin = zeros(Int, nk); ndimwin = zeros(Int, nk); ndimfroz = zeros(Int, nk)
-    indxfroz = [Int[] for _ in 1:nk]
-    indxnfroz = [Int[] for _ in 1:nk]
-    lfrozen = [Bool[] for _ in 1:nk]
-    winbands = [Int[] for _ in 1:nk]
+    nk = size(eig, 2)
+    in_frozen = _in_frozen_window(froz_min, froz_max)
+    winbands = Vector{Vector{Int}}(undef, nk)
+    is_frozen = Vector{Vector{Bool}}(undef, nk)
     for k in 1:nk
-        e = @view eig[:, k]
-        bands = Int[]; lf = Bool[]
-        for i in 1:nb
-            (e[i] < win_min || e[i] > win_max) && continue          # discard: outside energy win
-            p = sum(abs2(A[i, w, k]) for w in 1:num_wann)
-            # Non-orthogonal atomic projectors (overlapping orbitals on different sites) can
-            # push the projectability slightly above 1; tolerate a few percent and clamp.
-            (p < -1e-8 || p > 1.05) &&
-                error("dis_windows_proj: projectability $p ∉ [0,1] at band $i, k=$k — " *
-                      ".amn columns far from orthonormal")
-            p = clamp(p, 0.0, 1.0)
-            isfroz = p >= proj_max || (frozen && froz_min <= e[i] <= froz_max)
-            if isfroz
-                push!(bands, i); push!(lf, true)
-            elseif p >= proj_min                                    # disentangle pool
-                push!(bands, i); push!(lf, false)
-            end                                                     # else discard
+        bands, mask = Int[], Bool[]
+        for n in axes(eig, 1)
+            win_min <= eig[n, k] <= win_max || continue
+            p = _projectability(@view(A[n, :, k]), n, k)
+            freeze = p >= proj_max || in_frozen(eig[n, k])
+            (freeze || p >= proj_min) || continue
+            push!(bands, n)
+            push!(mask, freeze)
         end
-        nd = length(bands)
-        nd >= num_wann || error("PDWF ndimwin ($nd) < num_wann ($num_wann) at k=$k")
-        nf = count(lf)
-        nf <= num_wann || error("PDWF ndimfroz ($nf) > num_wann at k=$k")
-        nfirstwin[k] = isempty(bands) ? 1 : bands[1]
-        ndimwin[k] = nd
-        ndimfroz[k] = nf
-        winbands[k] = bands
-        lfrozen[k] = lf
-        indxfroz[k] = findall(lf)
-        indxnfroz[k] = findall(.!lf)
+        isempty(bands) && error("disentangle: no band kept at k-point $k")
+        winbands[k], is_frozen[k] = bands, mask
     end
-    # PDWF freezes by projectability even with no energy frozen window; the frozen-locking
-    # path must run whenever ANY state is frozen anywhere.
-    any_frozen = frozen || any(>(0), ndimfroz)
-    return WindowData(nfirstwin, ndimwin, ndimfroz, indxfroz, indxnfroz, lfrozen, any_frozen, winbands)
+    return WindowData(winbands, is_frozen, froz_max !== nothing || any(any, is_frozen), num_wann)
 end
 
-"True iff fractional k is inside any (centre_frac, radius) sphere (2π reciprocal metric)."
-function _in_any_sphere(kf, spheres::Vector{<:Tuple}, recip::AbstractMatrix)
-    kfv = SVector{3,Float64}(kf...)
-    for (c, r) in spheres
-        df = kfv .- SVector{3,Float64}(c...)
-        dff = round.(df) .- df                     # nearest periodic image (anint(df) − df)
-        dk = recip * dff                           # Cartesian Å⁻¹ (recip columns = b_i, 2π)
-        dot(dk, dk) < r^2 && return true
-    end
-    return false
+"Projectability of band `n` at k-point `k`; the trial orbitals must be close to orthonormal."
+function _projectability(a, n::Int, k::Int)
+    p = sum(abs2, a)
+    p <= 1.05 || error("disentangle: projectability $p > 1 for band $n at k-point $k; " *
+                       "are the trial orbitals orthonormal?")
+    return min(p, 1.0)
 end
 
-"Window-slim the eigenvalues, projections A, and overlaps M to window-local indices."
+"""
+    slim_data(eig, A, M, kpb, wd) -> (eigwin, Awin, Mwin)
+
+Energies, projections and overlaps restricted to the kept bands: `eigwin[k]`, `Awin[k]` and
+`Mwin[k][b]` (n(k) × n(k+b)).
+"""
 function slim_data(eig, A, M, kpb, wd::WindowData)
-    nb, nk = size(eig)
-    nntot = size(M, 3)
-    num_wann = size(A, 2)
-    # winbands[k] holds the absolute band indices in the window (contiguous for the energy
-    # path, possibly non-contiguous for PDWF where mid-window low-projectability states are
-    # discarded); all window-local extraction goes through it.
-    wb = wd.winbands
-    eigwin = [Float64[eig[wb[k][i], k] for i in 1:wd.ndimwin[k]] for k in 1:nk]
-    Awin = Vector{Matrix{ComplexF64}}(undef, nk)
-    for k in 1:nk
-        Awin[k] = ComplexF64[A[wb[k][i], j, k] for i in 1:wd.ndimwin[k], j in 1:num_wann]
-    end
-    # Mwin[k][nn] is ndimwin[k] × ndimwin[k2]
-    Mwin = Vector{Vector{Matrix{ComplexF64}}}(undef, nk)
-    for k in 1:nk
-        Mwin[k] = Vector{Matrix{ComplexF64}}(undef, nntot)
-        for nn in 1:nntot
-            k2 = kpb[nn, k]
-            Mwin[k][nn] = ComplexF64[M[wb[k][i], wb[k2][j], nn, k]
-                                     for i in 1:wd.ndimwin[k], j in 1:wd.ndimwin[k2]]
-        end
-    end
+    bands, nk = wd.winbands, size(eig, 2)
+    eigwin = [eig[bands[k], k] for k in 1:nk]
+    Awin = [A[bands[k], :, k] for k in 1:nk]
+    Mwin = [[M[bands[k], bands[kpb[b, k]], b, k] for b in axes(M, 3)] for k in 1:nk]
     return eigwin, Awin, Mwin
 end
 
-"SVD/polar orthonormalisation of a rectangular projection block: U = Z·V† (drop singular values)."
-function svd_orthonormalize(A::AbstractMatrix{ComplexF64})
+# ---------------------------------------------------------------------------
+# Trial subspace
+# ---------------------------------------------------------------------------
+
+"Isometry closest to `A` (unitary polar factor `U·V†` of `A = U·Σ·V†`)."
+function svd_orthonormalize(A::AbstractMatrix{<:Union{Float64,ComplexF64}})
     F = svd(A)
     return F.U * F.Vt
 end
 
 """
-    dis_project(Awin, wd) -> U_opt
+    trial_subspaces(Awin, wd, num_wann) -> Uopt
 
-Initial optimal-subspace embedding per k from the trial projections (SMV Sec. III.D), then lock
-the frozen states (SMV Eq. 27) when a frozen window is present.
+Trial subspace at each k: the span of the projected trial orbitals, corrected to contain the
+frozen bands.
 """
-function dis_project(Awin::Vector{Matrix{ComplexF64}}, wd::WindowData, num_wann::Int)
-    nk = length(Awin)
-    Uopt = Vector{Matrix{ComplexF64}}(undef, nk)
-    for k in 1:nk
-        Uopt[k] = svd_orthonormalize(Awin[k])           # ndimwin × num_wann, orthonormal columns
-    end
-    wd.frozen && dis_proj_froz!(Uopt, wd, num_wann)
+function trial_subspaces(Awin::Vector{Matrix{ComplexF64}}, wd::WindowData, num_wann::Int)
+    Uopt = svd_orthonormalize.(Awin)
+    wd.has_frozen && lock_frozen_bands!(Uopt, wd, num_wann)
     return Uopt
 end
 
-"Lock frozen bands into U_opt (SMV Eq. 27): project the trial subspace onto the non-frozen space."
-function dis_proj_froz!(Uopt, wd::WindowData, num_wann::Int)
-    for k in 1:length(Uopt)
-        nf = wd.ndimfroz[k]
-        nf == 0 && continue
-        nd = wd.ndimwin[k]
-        if num_wann > nf
-            U = Uopt[k]
-            Ps = U * U'                                  # projector onto trial subspace
-            Q = Diagonal([wd.lfrozen[k][n] ? 0.0 : 1.0 for n in 1:nd])
-            CQPQ = Hermitian(Q * Ps * Q)
-            F = eigen(CQPQ)                              # ascending eigenvalues
-            nsel = num_wann - nf
-            # Take the nsel largest eigenvectors of CQPQ = Q Pₛ Q (support on the non-frozen
-            # subspace; frozen directions are eigenvalue-0).
-            all(v -> -1e-8 <= v <= 1 + 1e-8, F.values) ||
-                error("dis_proj_froz: QPQ eigenvalues outside [0,1] at k=$k")
-            # Ortho-fix (reference default, disentangle.F90:2123-2227): when a *required*
-            # eigenvalue is ≈0 it is degenerate with the frozen null space of QPQ, and the
-            # returned eigenvector may point into the frozen span. Re-select those vectors by
-            # explicit orthogonality to the frozen states (a frozen state m is the unit vector
-            # e_{indxfroz[m]}, so orthogonality is |v[ifz]| ≤ eps8 for every frozen index).
-            nzero = count(j -> F.values[j] < 1e-8, nd-nsel+1:nd)
-            Unew = zeros(ComplexF64, nd, num_wann)
-            if nzero == 0
-                for (col, l) in enumerate(nf+1:num_wann)          # ascending, as the reference
-                    Unew[:, l] = F.vectors[:, nd-nsel+col]
-                end
-            else
-                goods = nsel - nzero
-                vmap = Int[nd - c + 1 for c in 1:goods]           # top eigenvectors, descending
-                for _ in 1:nzero
-                    found = 0
-                    for v in nd:-1:1
-                        v in vmap && continue
-                        if all(ifz -> abs(F.vectors[ifz, v]) <= 1e-8, wd.indxfroz[k])
-                            found = v
-                            break
-                        end
-                    end
-                    found == 0 && error("dis_proj_froz: ortho-fix failed to find enough " *
-                                        "frozen-orthogonal eigenvectors at k=$k")
-                    push!(vmap, found)
-                end
-                for (col, l) in enumerate(nf+1:num_wann)
-                    Unew[:, l] = F.vectors[:, vmap[col]]
-                end
-            end
+"""
+    lock_frozen_bands!(Uopt, wd, num_wann) -> Uopt
+
+Force the f frozen bands into each trial subspace. Columns 1…f become unit vectors on them; the
+other num_wann − f columns are the directions in the non-frozen bands with the largest weight in
+the trial subspace, i.e. the leading eigenvectors of QPQ (SMV01 Sec. III.G, Eq. 27).
+
+With W the non-frozen rows of the trial V, that block of QPQ is WW†, so the vectors are the
+leading left singular vectors of W. They have no component on the frozen bands and stay
+orthonormal even if some of the weights vanish.
+"""
+function lock_frozen_bands!(Uopt::Vector{Matrix{ComplexF64}}, wd::WindowData, num_wann::Int)
+    for (k, V) in enumerate(Uopt)
+        f, free = wd.num_frozen[k], wd.free_rows[k]
+        f == 0 && continue
+        W = svd(V[free, :]).U
+        fill!(V, 0)
+        for (column, row) in enumerate(wd.frozen_rows[k])
+            V[row, column] = 1
+        end
+        V[free, f+1:num_wann] = @view W[:, 1:num_wann-f]
+    end
+    return Uopt
+end
+
+# ---------------------------------------------------------------------------
+# Minimisation of Ω_I
+# ---------------------------------------------------------------------------
+
+"""
+    zmatrix(Mwin, Uopt, kpb, wb) -> Z
+
+`Z(k) = Σ_b w_b X X†` with `X = M(k,b) V(k+b)`, over all kept bands of each k-point: SMV01
+Eq. 21 extended to the frozen rows.
+"""
+function zmatrix(Mwin, Uopt::Vector{Matrix{ComplexF64}}, kpb::Matrix{Int}, wb::Matrix{Float64})
+    Z = Vector{Matrix{ComplexF64}}(undef, length(Uopt))
+    @maybe_threads (length(Uopt) >= SUBSPACE_THREAD_MIN) for k in 1:length(Uopt)
+        Z[k] = _zmatrix_kpoint(Mwin[k], Uopt, @view(kpb[:, k]), @view(wb[:, k]))
+    end
+    return Z
+end
+
+# Each k-point costs several matrix products and an eigenproblem, so threads pay off early.
+const SUBSPACE_THREAD_MIN = 16
+
+function _zmatrix_kpoint(Mk::Vector{Matrix{ComplexF64}}, Uopt::Vector{Matrix{ComplexF64}},
+                         neighbours, weights)
+    n, num_wann = size(Mk[1], 1), size(Uopt[1], 2)
+    Z = zeros(ComplexF64, n, n)
+    X = Matrix{ComplexF64}(undef, n, num_wann)
+    for (b, kb) in enumerate(neighbours)
+        mul!(X, Mk[b], Uopt[kb])
+        BLAS.herk!('U', 'N', weights[b], X, 1.0, Z)
+    end
+    for j in 1:n, i in 1:j-1                 # herk! fills the upper triangle only
+        Z[j, i] = conj(Z[i, j])
+    end
+    return Z
+end
+
+"Weight `tr(V† Z V)` of the subspace `V` in `Z`; Ω_I is what is missing from `N_w Σ_b w_b`."
+_subspace_weight(V, Z) = real(dot(V, Z * V))
+
+"""
+    omega_invariant(Uopt, Z, wb) -> Ω_I
+
+Gauge-invariant spread (SMV01 Eq. 12) of the subspaces `Uopt`, given `Z = zmatrix(…)` computed
+from these same subspaces.
+"""
+function omega_invariant(Uopt, Z, wb::Matrix{Float64})
+    num_wann = size(first(Uopt), 2)
+    return (num_wann * sum(wb) - sum(_subspace_weight.(Uopt, Z))) / length(Uopt)
+end
+
+"""
+    _minimise_omega_I!(Uopt, Mwin, bv, wd; num_iter, mix_ratio, conv_tol, conv_window, sitesym,
+                       verbose) -> (Ω_I, trace)
+
+Self-consistent minimisation of Ω_I (SMV01 Sec. III). In iteration i the free part of V(k) is
+replaced by the leading eigenvectors of the mixed `Z̄_i = β Z_i + (1−β) Z̄_{i−1}`, where Z_i holds
+the neighbours' subspaces of iteration i−1 for all k. `trace` lists `(i, Ω_prev, Ω_new, Δ)`:
+Ω_prev is the value predicted from the eigenvalues of Z̄_i, equal to Ω_I[V_{i−1}] at
+self-consistency; Ω_new is Ω_I[V_i]; and Δ = Ω_prev/Ω_new − 1.
+"""
+function _minimise_omega_I!(Uopt::Vector{Matrix{ComplexF64}}, Mwin, bv::BVectors, wd::WindowData;
+                            num_iter::Int, mix_ratio::Float64, conv_tol::Float64,
+                            conv_window::Int, sitesym, verbose::Bool)
+    nk, num_wann = length(Uopt), size(Uopt[1], 2)
+    trace = Tuple{Int,Float64,Float64,Float64}[]
+    Z = zmatrix(Mwin, Uopt, bv.kpb, bv.wb)
+    Ω = omega_invariant(Uopt, Z, bv.wb)
+    Zmix = Matrix{ComplexF64}[]
+    settled = 0                                  # iterations in a row with |Δ| < conv_tol
+    for iter in 1:num_iter
+        Zfree = _free_blocks(Z, wd, sitesym)
+        if iter == 1
+            Zmix = Zfree
         else
-            Unew = zeros(ComplexF64, nd, num_wann)
+            for (mixed, new) in zip(Zmix, Zfree)
+                mixed .= mix_ratio .* new .+ (1 - mix_ratio) .* mixed
+            end
         end
-        # frozen columns 1..nf: unit vectors on the frozen bands
-        for (l, ifz) in enumerate(wd.indxfroz[k])
-            Unew[:, l] .= 0
-            Unew[ifz, l] = 1
-        end
-        Uopt[k] = Unew
+        weight = _update_subspaces!(Uopt, Zmix, Z, wd, sitesym)
+        Ωprev = (num_wann * sum(bv.wb) - weight) / nk
+        Z = zmatrix(Mwin, Uopt, bv.kpb, bv.wb)
+        Ω = omega_invariant(Uopt, Z, bv.wb)
+        Δ = Ωprev / Ω - 1
+        push!(trace, (iter, Ωprev, Ω, Δ))
+        verbose && @info "disentangle" iter omega_I_prev = Ωprev omega_I = Ω delta = Δ
+        settled = abs(Δ) < conv_tol ? settled + 1 : 0
+        settled >= max(conv_window, 1) && break
+    end
+    return Ω, trace
+end
+
+"The part of each Z(k) that acts on the non-frozen bands."
+_free_blocks(Z, wd::WindowData, ::Nothing) =
+    [Zk[free, free] for (Zk, free) in zip(Z, wd.free_rows)]
+
+"""
+Update every V(k) from `Zmix`; returns the total weight `Σ_k tr(V† Z V)` it predicts. The frozen
+columns do not change and contribute their diagonal elements of the unmixed `Z`.
+"""
+function _update_subspaces!(Uopt, Zmix, Z, wd::WindowData, ::Nothing)
+    weight = zeros(length(Uopt))
+    @maybe_threads (length(Uopt) >= SUBSPACE_THREAD_MIN) for k in 1:length(Uopt)
+        weight[k] = sum(m -> real(Z[k][m, m]), wd.frozen_rows[k]; init=0.0) +
+                    _update_free_columns!(Uopt[k], Zmix[k], wd.free_rows[k])
+    end
+    return sum(weight)
+end
+
+"Put the leading eigenvectors of `Zfree` in the last columns of `V`; returns their eigenvalues' sum."
+function _update_free_columns!(V::Matrix{ComplexF64}, Zfree::Matrix{ComplexF64}, free::Vector{Int})
+    n, num_wann = size(V)
+    nfree = length(free)
+    f = n - nfree
+    f == num_wann && return 0.0
+    values, vectors = _hermitian_eigen!(copy(Zfree))
+    leading = nfree-(num_wann-f)+1:nfree
+    V[free, f+1:num_wann] = @view vectors[:, leading]
+    return sum(@view values[leading])
+end
+
+# --- Symmetry-adapted subspaces (Sakuma, PRB 87, 235109 (2013)) ---
+#
+# Z is averaged over the symmetry star onto one representative k per star, the constrained
+# maximisation is done there, and V on the rest of the star follows by symmetry.
+
+"Error unless the windows fit the band representation of the `.dmn` file."
+function _check_symmetry_windows(wd::WindowData)
+    any(>(0), wd.num_frozen) && error("site_symmetry: frozen bands are not supported")
+    # The representation matrices are indexed from the first band of the calculation.
+    all(==(1:wd.num_kept[1]), wd.winbands) ||
+        error("site_symmetry: all k-points must keep the same bands 1:n in the outer window")
+end
+
+_free_blocks(Z, ::WindowData, sitesym) = symmetrize_zmatrix!(copy.(Z), sitesym)
+
+function _update_subspaces!(Uopt, Zmix, Z, wd::WindowData, sitesym)
+    # Zmix at a representative is summed over its star, so tr λ counts the whole star.
+    weight = sum(sitesym.ir2ik) do k
+        real(tr(optimal_symmetric_subspace!(Uopt[k], Zmix[k], sitesym, k, wd.num_kept[k])))
+    end
+    _symmetrize_uopt!(Uopt, sitesym)
+    return weight
+end
+
+"Make the subspace bases obey the symmetry relations between and within the stars."
+function _symmetrize_uopt!(Uopt::Vector{Matrix{ComplexF64}}, sitesym)
+    U = stack(Uopt)
+    symmetrize_u!(U, sitesym, sitesym.d_band, sitesym.d_wann)
+    for k in eachindex(Uopt)
+        Uopt[k] .= @view U[:, :, k]
     end
     return Uopt
 end
 
-"Z-matrix (SMV Eq. 21) restricted to the non-frozen rows, for a single k."
-function zmatrix(Mwin_k::Vector{Matrix{ComplexF64}}, Uopt, kpb, wd::WindowData, bv::BVectors,
-                 k::Int, num_wann::Int)
-    nfz = wd.indxnfroz[k]
-    ndimk = length(nfz)
-    Z = zeros(ComplexF64, ndimk, ndimk)
-    cbw = Matrix{ComplexF64}(undef, size(Mwin_k[1], 1), num_wann)   # ndimwin[k] × num_wann
-    for nn in 1:bv.nntot
-        w = bv.wb[nn, k]
-        k2 = kpb[nn, k]
-        mul!(cbw, Mwin_k[nn], Uopt[k2])
-        for n in 1:ndimk
-            q = nfz[n]
-            for m in 1:n
-                p = nfz[m]
-                csum = zero(ComplexF64)
-                @inbounds for l in 1:num_wann
-                    csum += cbw[p, l] * conj(cbw[q, l])
-                end
-                Z[m, n] += w * csum
-            end
-        end
-    end
-    for n in 1:ndimk, m in 1:n-1
-        Z[n, m] = conj(Z[m, n])
-    end
-    return Hermitian(Z)
-end
-
-"Ω_I of the current subspaces: (1/N_k) Σ_k Σ_b w_b (num_wann − Σ_{mn}|⟨w_m,k|w_n,k+b⟩|²)."
-function omega_invariant(Mwin, Uopt, kpb, bv::BVectors, num_wann::Int)
-    nk = length(Uopt)
-    wbtot = sum(@view bv.wb[:, 1])
-    ndmax = maximum(size(u, 1) for u in Uopt)
-    t1 = Matrix{ComplexF64}(undef, num_wann, ndmax)
-    cww = Matrix{ComplexF64}(undef, num_wann, num_wann)
-    tot = 0.0
-    for k in 1:nk
-        s = num_wann * wbtot
-        for nn in 1:bv.nntot
-            k2 = kpb[nn, k]
-            t1v = @view t1[:, 1:size(Uopt[k2], 1)]
-            mul!(t1v, Uopt[k]', Mwin[k][nn])
-            mul!(cww, t1v, Uopt[k2])                     # num_wann × num_wann
-            s -= bv.wb[nn, k] * sum(abs2, cww)
-        end
-        tot += s
-    end
-    return tot / nk
-end
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
 
 "Result of disentanglement, ready for MV localisation and interpolation."
 struct DisentangleResult
     U0::Array{ComplexF64,3}        # initial square gauge (num_wann × num_wann × nkpt)
     Mrot0::Array{ComplexF64,4}     # num_wann×num_wann gauge overlaps for the localiser
     eigval_opt::Matrix{Float64}    # subspace eigenvalues (num_wann × nkpt), for interpolation
-    Uopt::Vector{Matrix{ComplexF64}}  # optimal-subspace embeddings (ndimwin × num_wann) per k
+    Uopt::Vector{Matrix{ComplexF64}}  # optimal-subspace embeddings (num_kept × num_wann) per k
     omega_I::Float64               # converged Ω_I (invariant through localisation)
     omega_I_trace::Vector{Tuple{Int,Float64,Float64,Float64}}  # (iter, ΩI(i-1), ΩI(i), Δ)
     niter::Int
@@ -324,237 +365,101 @@ struct DisentangleResult
 end
 
 """
-    disentangle(model; win_min=-Inf, win_max=Inf, froz_min=-Inf, froz_max=nothing,
-                num_iter=200, mix_ratio=0.5, conv_tol=1e-10, conv_window=3,
-                verbose=false) -> DisentangleResult
+    disentangle(model; win_min, win_max, froz_min, froz_max, num_iter=200, mix_ratio=0.5,
+                conv_tol=1e-10, conv_window=3, verbose=false, spheres, sphere_first_wann=1,
+                froz_proj=false, proj_min=0.0, proj_max=1.0, sitesym, gamma=false)
+        -> DisentangleResult
+    disentangle(model, win::WinInput; kwargs...)
 
-Full SMV disentanglement: window selection, projection + frozen locking, Z-matrix subspace
-iteration, subspace-Hamiltonian diagonalisation, and handoff to the localiser. Windows are in eV;
-a frozen window exists iff `froz_max` is given. The defaults (no windows) disentangle over all
-`num_bands` states.
+Extract the `num_wann`-dimensional subspace of minimal Ω_I from the bands in the outer window
+(energies in eV) and the starting gauge for its localisation. The iteration stops when the
+relative change of Ω_I stays below `conv_tol` for `conv_window` iterations.
 
-The `disentangle(model, win::WinInput)` method pulls all of these from a parsed `.win` instead.
+- `froz_max = nothing` means no frozen window. `spheres` and `sphere_first_wann`: see
+  [`energy_windows`](@ref).
+- `froz_proj` selects and freezes bands by projectability ([`projectability_windows`](@ref)).
+- `sitesym` keeps the subspaces symmetry-adapted. `gamma` returns a real gauge (one k-point).
 """
 function disentangle(model::Model;
                      win_min::Float64=-Inf, win_max::Float64=Inf,
                      froz_min::Float64=-Inf, froz_max::Union{Nothing,Float64}=nothing,
                      num_iter::Int=200, mix_ratio::Float64=0.5,
                      conv_tol::Float64=1e-10, conv_window::Int=3, verbose::Bool=false,
-                     spheres::Union{Nothing,Vector{<:Tuple}}=nothing, sphere_first_wann::Int=1,
+                     spheres=nothing, sphere_first_wann::Int=1,
                      froz_proj::Bool=false, proj_min::Float64=0.0, proj_max::Float64=1.0,
                      sitesym=nothing, gamma::Bool=false)
-    model.eig !== nothing || error("disentanglement requires band energies (.eig)")
-    nw = model.num_wann
-    bv = model.bvectors
-    kpb = bv.kpb
-    nk = nkpt(model.kgrid)
-    dis_num_iter, dis_mix_ratio = num_iter, mix_ratio
-    dis_conv_tol, dis_conv_window = conv_tol, conv_window
-    # The reference assumes the .eig band order is ascending per k (window selection relies on it).
-    # Do NOT sort here: sorting the energies without also permuting the A/M rows would desync them.
-    eig = model.eig
-    for k in 1:nk
-        issorted(@view eig[:, k]) ||
-            @warn "eig at k=$k is not ascending; disentanglement windowing assumes ascending band " *
-                  "order (matching the reference). Tiny inversions among degenerate bands are benign." maxlog=1
-    end
+    eig, bv, num_wann = model.eig, model.bvectors, model.num_wann
+    eig === nothing && error("disentangle: band energies (.eig) are required")
+    gamma && nkpt(model.kgrid) != 1 && error("disentangle: gamma requires a single k-point")
+    all(issorted, eachcol(eig)) ||
+        @warn "disentangle: band energies are not in ascending order at every k-point"
 
-    wd = if froz_proj
-        dis_windows_proj(eig, model.A, nw; win_min=win_min, win_max=win_max,
-                         froz_min=froz_min, froz_max=froz_max,
-                         proj_min=proj_min, proj_max=proj_max)
-    else
-        dis_windows(eig, nw; win_min=win_min, win_max=win_max,
-                    froz_min=froz_min, froz_max=froz_max,
-                    spheres=spheres, kfrac=(spheres === nothing ? nothing : model.kgrid.frac),
-                    recip=(spheres === nothing ? nothing : model.lattice.B),
-                    sphere_first_wann=sphere_first_wann)
-    end
-    eigwin, Awin, Mwin = slim_data(eig, model.A, model.M, kpb, wd)
-    Uopt = dis_project(Awin, wd, nw)
-    # Symmetry-adapted mode (site_symmetry with num_bands > num_wann): the reference's
-    # constrained Ω_I minimiser. Requires no frozen states (matches the reference's
-    # 'not implemented in symmetry-adapted mode' guard) and symmetric initial embeddings.
+    energies = (; win_min, win_max, froz_min, froz_max)
+    wd = froz_proj ?
+         projectability_windows(eig, model.A, num_wann; energies..., proj_min, proj_max) :
+         energy_windows(eig, num_wann; energies..., spheres, kfrac=model.kgrid.frac,
+                     recip=model.lattice.B, sphere_first_wann)
+    eigwin, Awin, Mwin = slim_data(eig, model.A, model.M, bv.kpb, wd)
+
+    Uopt = trial_subspaces(Awin, wd, num_wann)
     if sitesym !== nothing
-        all(==(0), wd.ndimfroz) ||
-            error("site_symmetry: a frozen window is not implemented in symmetry-adapted " *
-                  "mode (matches the reference)")
-        _symmetrize_uopt!(Uopt, sitesym, wd)
+        _check_symmetry_windows(wd)
+        _symmetrize_uopt!(Uopt, sitesym)
     end
+    omega_I, trace = _minimise_omega_I!(Uopt, Mwin, bv, wd; num_iter, mix_ratio, conv_tol,
+                                        conv_window, sitesym, verbose)
 
-    wbtot = sum(@view bv.wb[:, 1])
-    trace = Tuple{Int,Float64,Float64,Float64}[]
-    history = fill(Inf, dis_conv_window)
-    Zin = Vector{Matrix{ComplexF64}}(undef, nk)
-    # gemm scratch for the per-iteration frozen-overlap Ω_I sums
-    froz_t1 = Matrix{ComplexF64}(undef, nw, maximum(wd.ndimwin))
-    froz_cww = Matrix{ComplexF64}(undef, nw, nw)
-    niter = 0
-    for iter in 1:dis_num_iter
-        niter = iter
-        # Build/mix the Z matrices (only for k with non-frozen states).
-        Zout = Vector{Matrix{ComplexF64}}(undef, nk)
-        @maybe_threads (nk >= THREAD_MIN) for k in 1:nk
-            if wd.ndimfroz[k] == nw
-                Zout[k] = zeros(ComplexF64, 0, 0)
-            else
-                Zout[k] = Matrix(zmatrix(Mwin[k], Uopt, kpb, wd, bv, k, nw))
-            end
-        end
-        sitesym === nothing || symmetrize_zmatrix!(Zout, sitesym)
-        if iter == 1
-            Zin = Zout
-        else
-            for k in 1:nk
-                isempty(Zin[k]) && continue
-                # In symmetry-adapted mode only the irreducible representatives are mixed
-                # (only they feed the constrained update); the rest are never read.
-                sitesym === nothing || sitesym.ir2ik[sitesym.ik2ir[k]] == k || continue
-                Zin[k] .= dis_mix_ratio .* Zout[k] .+ (1 - dis_mix_ratio) .* Zin[k]
-                Zout[k] .= Zin[k]'          # Zout[k] is rebuilt next iteration — free scratch
-                Zin[k] .= (Zin[k] .+ Zout[k]) ./ 2
-            end
-        end
-
-        local womegai1
-        if sitesym !== nothing
-            # Constrained Ω_I update at each irreducible representative; each carries its
-            # star's weight nsym/|G_k|, and −tr Re λ replaces the Z-eigenvalue sum.
-            wk = zeros(nk)
-            for ir in 1:sitesym.nkptirr
-                ik = sitesym.ir2ik[ir]
-                ngk = count(==(ik), @view sitesym.kptsym[:, ir])
-                wk[ik] = nw * wbtot * sitesym.nsym / ngk
-                λ = dis_extract_symmetry!(Uopt[ik], Zin[ik], sitesym, ik, wd.ndimwin[ik])
-                wk[ik] -= sum(real(λ[j, j]) for j in 1:nw)
-            end
-            _symmetrize_uopt!(Uopt, sitesym, wd)       # re-project reps + propagate the stars
-            womegai1 = sum(wk) / nk
-        else
-            # Ω_I(i-1): num_wann·wbtot per k, minus frozen overlap, minus the largest Z
-            # eigenvalues. The frozen contribution is evaluated for ALL k against the
-            # previous-iteration neighbour subspaces BEFORE any k is updated (matches the
-            # reference's Ω_I(i-1) definition).
-            wk = fill(nw * wbtot, nk)
-            for k in 1:nk
-                nf = wd.ndimfroz[k]
-                nf == 0 && continue
-                for nn in 1:bv.nntot
-                    k2 = kpb[nn, k]
-                    t1v = @view froz_t1[:, 1:wd.ndimwin[k2]]
-                    mul!(t1v, Uopt[k]', Mwin[k][nn])
-                    mul!(froz_cww, t1v, Uopt[k2])
-                    for m in 1:nf, n in 1:nw
-                        wk[k] -= bv.wb[nn, k] * abs2(froz_cww[m, n])
-                    end
-                end
-            end
-            # Diagonalise Z (fixed from iteration start), subtract eigenvalues, update U_opt.
-            for k in 1:nk
-                nf = wd.ndimfroz[k]
-                nf < nw || continue
-                F = eigen(Hermitian(Zin[k]))                # ascending
-                nsel = nw - nf
-                wk[k] -= sum(@view F.values[end-nsel+1:end])
-                vecs = @view F.vectors[:, end-nsel+1:end]
-                for (col, l) in enumerate(nf+1:nw)
-                    Uopt[k][:, l] .= 0
-                    for (i, ir) in enumerate(wd.indxnfroz[k])
-                        Uopt[k][ir, l] = vecs[i, col]
-                    end
-                end
-            end
-            womegai1 = sum(wk) / nk
-        end
-
-        womegai = omega_invariant(Mwin, Uopt, kpb, bv, nw)
-        delta = womegai1 / womegai - 1
-        push!(trace, (iter, womegai1, womegai, delta))
-        verbose && @info "DIS iter $iter" ΩI_prev=womegai1 ΩI=womegai Δ=delta
-
-        history = circshift(history, -1); history[end] = delta
-        if iter >= dis_conv_window && all(h -> abs(h) < dis_conv_tol, history)
-            break
-        end
-    end
-
-    omega_I = omega_invariant(Mwin, Uopt, kpb, bv, nw)
-
-    # Γ-only: the optimal subspace of real Γ data is conjugation-closed — rotate the
-    # embedding to a real orthonormal basis so the real-orthogonal localiser can take over.
-    if gamma
-        nk == 1 || error("gamma_only disentanglement requires a single k-point")
-        Uopt[1] = ComplexF64.(realify_subspace(Uopt[1]))
-    end
-
-    # Post-iteration: diagonalise H in the optimal subspace, rotate U_opt to the eigenbasis.
-    # In symmetry-adapted mode only the eigenvalues are taken — U_opt must keep its
-    # star-relation U(Rk) = d·U(k)·D†, so the eigenbasis rotation is skipped (reference: the
-    # ceamp replacement is guarded by `.not. lsitesymmetry`).
-    eigval_opt = Matrix{Float64}(undef, nw, nk)
-    for k in 1:nk
-        Hsub = Uopt[k]' * Diagonal(eigwin[k]) * Uopt[k]        # num_wann × num_wann
-        if gamma                                               # keep the embedding real
-            Fr = eigen(Symmetric(real.(Hsub)))
-            eigval_opt[:, k] = Fr.values
-            Uopt[k] = Uopt[k] * Fr.vectors
-        else
-            F = eigen(Hermitian(Hsub))                         # ascending
-            eigval_opt[:, k] = F.values
-            sitesym === nothing && (Uopt[k] = Uopt[k] * F.vectors)
-        end
-    end
-
-    # Handoff: num_wann×num_wann overlaps + initial square gauge from ⟨ψ̃|g⟩.
-    Mrot0 = Array{ComplexF64,4}(undef, nw, nw, bv.nntot, nk)
-    U0 = Array{ComplexF64,3}(undef, nw, nw, nk)
-    if sitesym === nothing
-        for k in 1:nk
-            caa = Uopt[k]' * Awin[k]                           # num_wann × num_wann
-            if gamma                                           # real Löwdin, real gauge
-                Fr = svd(real.(caa))
-                U0[:, :, k] = ComplexF64.(Fr.U * Fr.Vt)
-            else
-                U0[:, :, k] = svd_orthonormalize(caa)
-            end
-        end
-    else
-        # Square gauge at the representatives only, then symmetrise in the Wannier
-        # representation (d_band := d_wann) and reconstruct the stars.
-        stloc = replace_d_matrix_band(sitesym)
-        for ir in 1:sitesym.nkptirr
-            ik = sitesym.ir2ik[ir]
-            U0[:, :, ik] = svd_orthonormalize(Uopt[ik]' * Awin[ik])
-        end
-        symmetrize_u!(U0, stloc, stloc.d_band, stloc.d_wann)
-    end
-    for k in 1:nk, nn in 1:bv.nntot
-        k2 = kpb[nn, k]
-        Mrot0[:, :, nn, k] = Uopt[k]' * Mwin[k][nn] * Uopt[k2]
-    end
-    # Fold the initial square gauge into the overlaps for the localiser.
-    Mrot0 = rotate_overlaps(Mrot0, U0, kpb)
-
-    return DisentangleResult(U0, Mrot0, eigval_opt, Uopt, omega_I, trace, niter, wd)
+    gamma && (Uopt[1] = realify_subspace(Uopt[1]))
+    eigval_opt = _subspace_energies!(Uopt, eigwin; rotate=(sitesym === nothing), gamma)
+    U0 = _starting_gauge(Uopt, Awin, sitesym, gamma)
+    Mrot0 = _subspace_overlaps(Mwin, Uopt, U0, bv.kpb)
+    return DisentangleResult(U0, Mrot0, eigval_opt, Uopt, omega_I, trace, length(trace), wd)
 end
 
-"Symmetrise the disentanglement subspace embeddings (uniform window) using the band
-representation d_band and the Wannier representation d_wann of a `Sitesym`."
-function _symmetrize_uopt!(Uopt::Vector{Matrix{ComplexF64}}, sitesym, wd::WindowData)
-    nd = wd.ndimwin[1]
-    all(==(nd), wd.ndimwin) ||
-        error("site_symmetry disentanglement currently requires a uniform window")
-    nw = size(Uopt[1], 2)
-    nk = length(Uopt)
-    arr = Array{ComplexF64,3}(undef, nd, nw, nk)
-    for k in 1:nk
-        arr[:, :, k] = Uopt[k]
+_hermitian_eigen!(H::Matrix{Float64}) = LAPACK.syev!('V', 'U', H)   # see wannierise.jl
+
+"""
+Eigenvalues of the Hamiltonian in each subspace, `V† diag(ε) V` (SMV01 Sec. III.E), ascending.
+With `rotate`, the columns of V become the eigenvectors; a symmetry-adapted basis must stay as
+it is.
+"""
+function _subspace_energies!(Uopt, eigwin; rotate::Bool, gamma::Bool)
+    eigval_opt = Matrix{Float64}(undef, size(Uopt[1], 2), length(Uopt))
+    for (k, V) in enumerate(Uopt)
+        H = V' * (eigwin[k] .* V)
+        values, vectors = _hermitian_eigen!(gamma ? real(H) : H)
+        eigval_opt[:, k] = values
+        rotate && (Uopt[k] = V * vectors)
     end
-    symmetrize_u!(arr, sitesym, sitesym.d_band, sitesym.d_wann; n=nd)
-    for k in 1:nk
-        Uopt[k] = arr[:, :, k]
+    return eigval_opt
+end
+
+"Square gauge at each k closest to the trial orbitals: the unitary polar factor of V†A."
+function _starting_gauge(Uopt, Awin, sitesym, gamma::Bool)
+    num_wann = size(Uopt[1], 2)
+    U0 = zeros(ComplexF64, num_wann, num_wann, length(Uopt))
+    for k in (sitesym === nothing ? eachindex(Uopt) : sitesym.ir2ik)
+        S = Uopt[k]' * Awin[k]
+        U0[:, :, k] = gamma ? svd_orthonormalize(real(S)) : svd_orthonormalize(S)
     end
-    return Uopt
+    if sitesym !== nothing                       # both sides now carry the Wannier representation
+        inner = wannier_only(sitesym)
+        symmetrize_u!(U0, inner, inner.d_band, inner.d_wann)
+    end
+    return U0
+end
+
+"Overlaps between the starting Wannier-gauge states, `(V U0)(k)† M(k,b) (V U0)(k+b)`."
+function _subspace_overlaps(Mwin, Uopt, U0::Array{ComplexF64,3}, kpb::Matrix{Int})
+    num_wann, _, nk = size(U0)
+    W = [Uopt[k] * @view(U0[:, :, k]) for k in 1:nk]
+    Mrot0 = Array{ComplexF64,4}(undef, num_wann, num_wann, size(kpb, 1), nk)
+    @maybe_threads (nk >= SUBSPACE_THREAD_MIN) for k in 1:nk
+        for b in axes(kpb, 1)
+            mul!(view(Mrot0, :, :, b, k), W[k]', Mwin[k][b] * W[kpb[b, k]])
+        end
+    end
+    return Mrot0
 end
 
 "Compat method: pull the windows and iteration controls from a parsed `.win`."
