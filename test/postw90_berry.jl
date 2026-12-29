@@ -280,11 +280,13 @@ end
         @test out[3] ≈ 244.09181 rtol = 1e-5       # at E_F=26.0
         # Even mesh: all 4³ points lie on the ab-initio grid, where the interpolated Kramers
         # pairs are split by 1e-7 eV or less. The spin current must stay bounded there (a
-        # threshold below the splitting gives 7.7e4 at 17.9 eV).
+        # threshold below the splitting gives 7.7e4 at 17.9 eV). A few splittings are close to the
+        # threshold, so rounding alone (Julia version, relative noise of 1e-13 in H(R)) moves these
+        # values by up to 0.3 %; hence the loose tolerance.
         even = shc_fermiscan(sm; fermi_energies = [17.9, 26.0], kmesh = (4, 4, 4),
                              eigval_max = 30.0 + 2.0 / 3.0)
-        @test even[1] ≈ 1685.7682 rtol = 1e-5
-        @test even[2] ≈ 2127.8110 rtol = 1e-5
+        @test even[1] ≈ 1685.7682 rtol = 5e-3
+        @test even[2] ≈ 2127.8110 rtol = 5e-3
         @test abs(even[1] - out[2]) < 0.15 * abs(out[2])     # coarse mesh, same magnitude
         # A band exactly at E_F is empty: the static scan and the frequency scan at ω = 0
         # agree there, and the level may be lowered slightly without any change.
