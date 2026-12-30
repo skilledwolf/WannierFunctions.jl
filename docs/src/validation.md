@@ -24,7 +24,7 @@ Three classes of oracle, in decreasing order of strength:
    current, real part), the same tight-binding model is evaluated by an independent code (WannierBerri)
    and the results compared, with the agreement level and its limiting factor stated.
 
-The suite has 2307 tests in twelve files (count of 30 December 2026; one more is marked as skipped).
+The suite has 2321 tests in twelve files (count of 30 December 2026; one more is marked as skipped).
 Tests degrade gracefully: cases needing the reference clone or optional tools skip rather
 than fail.
 

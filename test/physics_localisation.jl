@@ -268,14 +268,25 @@ end
     random = tb_model(d, 1:norb, [cnoise(i, j, 21) for i in 1:norb, j in 1:norb])
     @test compute_spread(rotate_overlaps(random.M, initial_gauge(random.A), d.kpb),
                          random.bvectors).Ω > 0.5
-    for algorithm in (:rcg, :w90)
+    # Ω = 0 fixes every function only up to a lattice vector (which one depends on rounding), so
+    # functions are first moved back to the home cell: w_n(r) → w_n(r + s) is U_kn → e^{2πik·s} U_kn.
+    nearest(centre) = argmin(j -> norm(mod.(TRICLINIC \ centre - τ[:, j] .+ 0.5, 1) .- 0.5), 1:norb)
+    phases(shift) = [cispi(2 * dot(k, shift[:, n])) for _ in 1:1, n in 1:norb, k in d.kfrac]
+    recentred(U) = compute_spread(rotate_overlaps(random.M, U, d.kpb), random.bvectors).centres
+    away = [1 0 0 0; 0 0 -1 0; 0 0 1 0]                             # a deliberate shift, undone below
+    for algorithm in (:rcg, :w90), displaced in (false, true)
         res = run_wannier(random; algorithm, num_iter=2000)
         @test abs(res.spread.Ω) < 1e-9
-        found = [argmin(j -> norm(res.spread.centres[:, n] - centres[:, j]), 1:norb) for n in 1:norb]
+        displaced && (res.U .*= conj.(phases(away)))
+        moved = recentred(res.U)
+        found = [nearest(moved[:, n]) for n in 1:norb]
         @test sort(found) == 1:norb
-        @test res.spread.centres ≈ centres[:, found] atol = 1e-6
-        @test interpolate(random, res, kpath) ≈ exact atol = 1e-6
+        shift = round.(TRICLINIC \ moved - τ[:, found])
+        @test moved ≈ centres[:, found] + TRICLINIC * shift atol = 1e-6
         @test interpolate(random, res, d.kfrac) ≈ d.eig atol = 1e-10       # any gauge, on the mesh
+        res.U .*= phases(shift)
+        @test recentred(res.U) ≈ centres[:, found] atol = 1e-6
+        @test interpolate(random, res, kpath) ≈ exact atol = 1e-6
     end
 end
 
