@@ -91,8 +91,8 @@ E = bands(H, [[0,0,0], [0.5,0.5,0.5], [0.5,0,0.5]])   # fractional k-points
 ## Workflow B: all-Julia, no files (DFTK.jl)
 
 With DFTK installed, the package extension hands an SCF result straight to the wannieriser.
-Two requirements on the DFT side: run on the **full (symmetry-unreduced) Monkhorst–Pack
-grid** (`symmetries = false`), and converge a few empty bands if you need them.
+The SCF needs a Monkhorst–Pack grid that contains Γ, and enough converged empty bands if you
+want to disentangle. Symmetries can stay on: the Bloch functions are rotated to the full grid.
 
 The minimal-input path uses **SCDM automatic projections** — for an isolated group of bands
 (e.g. the four valence bands of silicon), `num_wann` is the only Wannier-specific input:
@@ -100,7 +100,7 @@ The minimal-input path uses **SCDM automatic projections** — for an isolated g
 ```julia
 using DFTK, WannierFunctions
 
-model  = model_DFT(lattice, atoms, positions; functionals=LDA(), symmetries=false)
+model  = model_DFT(lattice, atoms, positions; functionals=LDA())
 basis  = PlaneWaveBasis(model; Ecut=14, kgrid=(4,4,4))
 scfres = self_consistent_field(basis; tol=1e-10)
 
@@ -115,6 +115,15 @@ projectability-based disentanglement):
 projs  = [DFTK.HydrogenicWannierProjection(center, 2, 1, 0, 4.0) for center in centers]  # 2p_z
 wmodel = wannier_model(scfres, projs; num_wann=4, num_bands=20)
 ```
+
+The same calls work for
+
+- **ultrasoft and PAW** pseudopotentials, with a DFTK version that supports them (the overlaps and
+  projections then include the augmentation charges);
+- **collinear magnetism**: `wannier_model(scfres; num_wann, spin=1)` for spin up, `spin=2` for spin
+  down, one model per channel;
+- **spinors** (noncollinear magnetism, spin–orbit coupling): `num_wann` counts spinor functions, so
+  it is 8 for the valence bands of silicon. Each explicit projection is used for both spins.
 
 Runnable, validated versions of both:
 [`examples/06`](../../examples/06_dftk_end_to_end.jl),

@@ -45,4 +45,48 @@ let
                       conv_window = 5)
     @test res2.converged
     @test res2.spread.Ω ≈ res.spread.Ω atol = 1e-6
+
+    # The same crystal in the other representations DFTK offers. Without a magnetic moment and
+    # without spin-orbit coupling the bands are the same, so the spread is known.
+    symmetric(; kwargs...) = self_consistent_field(
+        PlaneWaveBasis(model_DFT(lattice, [Si, Si], [ones(3) / 8, -ones(3) / 8];
+                                 functionals = LDA(), kwargs...); Ecut = 14, kgrid = (4, 4, 4));
+        tol = 1e-10)
+    spread(m) = run_wannier(m).spread
+
+    # symmetry-reduced k-points
+    scf_sym = symmetric()
+    @test length(scf_sym.basis.kpoints) < 64
+    @test spread(wannier_model(scf_sym, projs; num_wann = 4)).Ω ≈ res.spread.Ω atol = 1e-6
+    @test spread(wannier_model(scf_sym; num_wann = 4)).Ω ≈ res.spread.Ω atol = 1e-6
+    @test_throws ErrorException wannier_model(scf_sym; num_wann = 4, spin = 2)
+
+    # collinear: one model per spin channel
+    scf_col = symmetric(; magnetic_moments = [0.0, 0.0], spin_polarization = :collinear)
+    for spin in (1, 2)
+        @test spread(wannier_model(scf_col; num_wann = 4, spin)).Ω ≈ res.spread.Ω atol = 1e-6
+    end
+    @test_throws ErrorException wannier_model(scf_col; num_wann = 4)
+
+    # spinors: every function twice
+    if hasmethod(DFTK.unfold_bz, Tuple{NamedTuple}, (:skip_hamiltonian,))
+        scf_full = symmetric(; spin_polarization = :full)
+        @test spread(wannier_model(scf_full, projs; num_wann = 8)).Ω ≈ 2res.spread.Ω atol = 1e-6
+        @test spread(wannier_model(scf_full; num_wann = 8)).Ω ≈ 2res.spread.Ω atol = 1e-6
+        @test_throws ErrorException wannier_model(scf_full, projs; num_wann = 4)
+    end
+
+    # Ultrasoft or PAW, if the environment names a silicon UPF file of that kind and the installed
+    # DFTK supports it. Without the augmentation charges the overlaps are wrong by about 10 %.
+    if haskey(ENV, "WANNIER_TEST_SI_USPP")
+        Siu = ElementPsp(:Si, load_psp(ENV["WANNIER_TEST_SI_USPP"]))
+        ultrasoft = model_DFT(lattice, [Siu, Siu], [ones(3) / 8, -ones(3) / 8]; functionals = PBE())
+        scf_us = self_consistent_field(
+            PlaneWaveBasis(ultrasoft; Ecut = 14, kgrid = (4, 4, 4), supersampling = sqrt(8));
+            tol = 1e-10)
+        mu = wannier_model(scf_us; num_wann = 4)
+        @test all(sum(abs2, M) <= 4 + 1e-6 for M in eachslice(mu.M; dims = (3, 4)))
+        @test spread(mu).Ω ≈ res.spread.Ω rtol = 0.02
+        @test spread(wannier_model(scf_us, projs; num_wann = 4)).Ω ≈ spread(mu).Ω atol = 1e-6
+    end
 end

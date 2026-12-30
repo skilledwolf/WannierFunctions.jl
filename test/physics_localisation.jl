@@ -238,6 +238,25 @@ end
 end
 
 # ---------------------------------------------------------------------------
+@testset "default optimiser: leaves the points where a diagonal overlap vanishes" begin
+    # Fact: when all bands of a model of point orbitals are taken, the orbitals themselves are the
+    # maximally localised functions and Ω = 0. From these six random gauges a pure descent stops
+    # at Ω between 7 and 18 Ų, at a zero of an M_nn, where the phase winds and Ω is not smooth.
+    # Rounding decides which way such a point is left, so one of the six may end elsewhere.
+    N, norb = (4, 4, 1), 2
+    d = tb_data(TRICLINIC, [0.13 -0.2; 0.05 0.27; 0.1 -0.15], generic_hops(norb), N)
+    bv = tb_model(d, 1:norb, Matrix{ComplexF64}(I, norb, norb)).bvectors
+    runs = map((3, 4, 5, 8, 9, 12)) do seed
+        U = stack(X -> W.expm_antiherm(2X), eachslice(generators(norb, prod(N), seed); dims=3))
+        localize(U, rotate_overlaps(d.M, U, d.kpb), bv)
+    end
+    @test count(r -> r.converged && abs(r.spread.Ω) < 1e-7, runs) >= 5
+    # The result is the lowest state that the search has seen, and Ω rises only in escape steps.
+    @test all(r -> r.spread.Ω <= minimum(r.omega_trace) + 1e-9, runs)
+    @test all(r -> 1 <= count(>(1e-9), diff(r.omega_trace)) < 20, runs)
+end
+
+# ---------------------------------------------------------------------------
 @testset "tight-binding model: its own H(R), centres, bands and r(R) come back" begin
     # Fact: point-like orbitals are Wannier functions of zero spread, the global minimum. From any
     # trial orbitals the minimiser must return Ω = 0, the orbital positions, and an H(R) that is the
@@ -541,7 +560,8 @@ end
     orthonormal(k, seed) = Matrix(qr([cnoise(p, n, k, seed) for p in 1:npts, n in 1:npts]).Q)
     "Overlaps of periodic parts; at the zone boundary u_{k+G}(r) = e^{−iG·r} u_k(r)."
     overlaps(u) = stack(Iterators.product(axes(kpb, 1), 1:nk)) do (b, k)
-        u[k]' * Diagonal([cispi(-2 * dot(SVector{3}(gpb[:, b, k]), r)) for r in grid]) * u[kpb[b, k]]
+        phase = [cispi(-2 * dot(SVector{3}(gpb[:, b, k]), r)) for r in grid]
+        u[k]' * Diagonal(repeat(phase, size(u[k], 1) ÷ npts)) * u[kpb[b, k]]     # spinors: up, down
     end
     spread(u, nb) = begin
         A = scdm_amn(k -> u[k], ng, kfrac, nb, nb)
@@ -554,6 +574,8 @@ end
     @test abs(sr.Ω) < 1e-10
     onto(c) = findfirst(r -> norm(mod.(lattice.A \ c - r .+ 0.5, 1) .- 0.5) < 1e-9, grid)
     @test sort([onto(c) for c in eachcol(sr.centres)]) == 1:npts
+    # The home cell is the one around the origin, where b·r stays away from the branch cut at ±π.
+    @test all(abs.(lattice.A \ sr.centres) .< 0.5 + 1e-9)
 
     # Fact: the density matrix does not depend on the gauge of the bands, so neither do the
     # Wannier functions obtained from its columns.
@@ -564,6 +586,19 @@ end
     @test su.ΩI > 1
     @test sv.Ω ≈ su.Ω atol = 1e-10
     @test sv.centres ≈ su.centres atol = 1e-10
+
+    # Fact, spinors: all functions on the grid with two spin components give every grid point twice.
+    # Without spin-orbit coupling the spinor bands are (u, 0) and (0, u) in any mixture, and the
+    # spinor Wannier functions are the scalar ones, once for each spin.
+    w = [Matrix(qr([cnoise(p, n, k, 32) for p in 1:2npts, n in 1:2npts]).Q) for k in 1:nk]
+    sw = spread(w, 2npts)
+    @test abs(sw.Ω) < 1e-10
+    @test sort([onto(c) for c in eachcol(sw.centres)]) == repeat(1:npts, inner=2)
+    w = [kron([1 0; 0 1], u[k]) * W.expm_antiherm(generators(2nb, 1, 50 + k)[:, :, 1]) for k in 1:nk]
+    sw = spread(w, 2nb)
+    @test sw.Ω ≈ 2su.Ω atol = 1e-10
+    @test sort(sw.spreads) ≈ repeat(sort(su.spreads), inner=2) atol = 1e-10
+    @test_throws ErrorException scdm_amn(k -> w[k][1:end-1, :], ng, kfrac, 2nb, 2nb)
 
     @test W.erfc_(0.5) ≈ 0.4795001221869535 atol = 1e-15
     @test W.erfc_(2.5) ≈ 4.069520174449589e-4 atol = 1e-18

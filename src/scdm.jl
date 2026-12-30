@@ -48,8 +48,9 @@ end
 
 Array-level SCDM core: `getu(k)` returns the periodic parts `u_mk(r)` on the `ng` real-space
 grid as an `(npts × ≥num_bands)` matrix with x fastest (the UNK layout; `vec` of an
-`ng₁×ng₂×ng₃` array). Used by [`scdm_projections`](@ref) (UNK files) and by the DFTK
-extension (in-memory wavefunctions).
+`ng₁×ng₂×ng₃` array). For spinors the matrix has twice the rows, all points of the up component
+and then all points of the down component. Used by [`scdm_projections`](@ref) (UNK files) and by
+the DFTK extension (in-memory wavefunctions).
 """
 function scdm_amn(getu::Function, ng::NTuple{3,Int}, kfrac::AbstractVector,
                   num_bands::Int, num_wann::Int;
@@ -75,7 +76,8 @@ function scdm_amn(getu::Function, ng::NTuple{3,Int}, kfrac::AbstractVector,
         @warn "no Γ point in the k-list; using the closest k for SCDM pivots" k = kfrac[kΓ]
 
     uΓ = getu(kΓ)
-    npts = prod(ng)
+    npts = size(uΓ, 1)                     # prod(ng), or twice that for spinors
+    npts in (prod(ng), 2prod(ng)) || error("scdm: $npts rows for a grid of $(prod(ng)) points")
 
     # Column-pivoted QR on W[m, r] = f(ε_mΓ) ψ*_m(r). At Γ, ψ = u.
     W = Matrix{ComplexF64}(undef, nb, npts)
@@ -85,14 +87,16 @@ function scdm_amn(getu::Function, ng::NTuple{3,Int}, kfrac::AbstractVector,
     end
     piv = qr(W, ColumnNorm()).p[1:nw]
 
-    # Pivot fractional coordinates (grid index n ↔ (n−1)/ng).
+    # Pivot fractional coordinates (grid index n ↔ (n−1)/ng), folded to [−½, ½). The choice of the
+    # lattice vector only translates the Wannier function; far from the origin b·r leaves (−π, π],
+    # and the spread minimisation can then end in a false minimum (seen for diamond).
     rfrac = Vector{NTuple{3,Float64}}(undef, nw)
     for (j, p) in enumerate(piv)
-        p0 = p - 1
+        p0 = (p - 1) % prod(ng)
         nx = p0 % ng[1]
         ny = (p0 ÷ ng[1]) % ng[2]
         nz = p0 ÷ (ng[1] * ng[2])
-        rfrac[j] = (nx / ng[1], ny / ng[2], nz / ng[3])
+        rfrac[j] = ((nx, ny, nz) ./ ng) .- (2 .* (nx, ny, nz) .>= ng)
     end
 
     A = Array{ComplexF64,3}(undef, nb, nw, nk)

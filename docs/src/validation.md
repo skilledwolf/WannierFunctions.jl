@@ -24,7 +24,7 @@ Three classes of oracle, in decreasing order of strength:
    current, real part), the same tight-binding model is evaluated by an independent code (WannierBerri)
    and the results compared, with the agreement level and its limiting factor stated.
 
-The suite has 2376 tests in twelve files (count of 30 December 2026; one more is marked as skipped).
+The suite has 2385 tests in twelve files (count of 30 December 2026; one more is marked as skipped).
 Tests degrade gracefully: cases needing the reference clone or optional tools skip rather
 than fail.
 
@@ -117,4 +117,22 @@ a spin-orbit model (six bands, four Wannier functions), and its numbers are stor
 | Irreducible-BZ integration | wedge AHC = full-BZ to 8·10⁻⁶; Fe morb to 2·10⁻⁶ with 78/512 k-points; DOS exact; k-reduction eigenvalue multiset exact |
 | Injection current | WannierBerri cross-validation on a shared TB model, ~10⁻⁴ agreement (degeneracy-regularisation limited) |
 | TB-model input | H(R)/r(R) file round-trip exact; Fe AHC reproduced from `_tb.dat` alone |
-| DFTK bridge | live silicon SCF: interpolated bands reproduce SCF eigenvalues to 10⁻¹² eV; SCDM and explicit projections reach the identical minimum |
+| DFTK bridge | live silicon SCF: interpolated bands reproduce SCF eigenvalues to 10⁻¹² eV; SCDM and explicit projections reach the identical minimum. Symmetry-reduced k-points, both channels of a collinear run and (twice) the spinor run give the same spread to 10⁻⁶ Ų. See [below](#dftk-ultrasoft-paw-magnetism-and-spinorbit-coupling) for ultrasoft, PAW, magnetic and spin–orbit cases |
+
+### DFTK: ultrasoft, PAW, magnetism and spin–orbit coupling
+
+Checked on 30 December 2026 with a development version of DFTK. DFTK 0.7.26 has neither ultrasoft, PAW
+nor spinors; with it, the symmetry-reduced and collinear silicon cases pass. "Band error" is the largest difference between interpolated bands and bands that
+DFTK computes directly at three or four k-points between the mesh points.
+
+| System | Result |
+|--------|--------|
+| Si, ultrasoft against norm-conserving, 4×4×4 | Ω 6.506 and 6.474 Ų; band error 0.2 eV for both, set by the mesh |
+| Diamond, PAW against norm-conserving, 4×4×4 | Ω 2.660 and 2.637 Ų; band errors equal within 0.001 eV |
+| GaAs with spin–orbit coupling, 28 valence bands with Ga 3d, norm-conserving | band error 0.27 eV on 4×4×4 and 0.13 eV on 6×6×6 |
+| bcc Fe, PAW, 13 functions per spin (3s, 3p, s–d) | reversing the moment swaps the two channels (Ω_I to 10⁻⁴ Ų); on 6×6×6 the bands up to 0.5 eV above the Fermi level agree within 0.02 eV for both spins |
+
+Entangled bands of a magnetic metal have several spread minima. For Fe the band error between mesh
+points rises to 0.2 eV in a poorer minimum, so compare a few settings of `scdm_mu` and `scdm_sigma` and
+take the lowest Ω. Spinor wavefunctions together with ultrasoft or PAW have not been tested.
+

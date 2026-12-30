@@ -160,6 +160,7 @@ anomalous_hall(bm; fermi_energy, kmesh=(25,25,25))
 ```julia
 wmodel = wannier_model(scfres; num_wann=4)                        # SCDM, projection-free
 wmodel = wannier_model(scfres, projections; num_wann, num_bands)  # explicit trial orbitals
+wmodel = wannier_model(scfres; num_wann, spin=1)                  # collinear: 1 = up, 2 = down
 # or fully manual, from your own arrays:
 wmodel = wannier_model(; unit_cell, kpoints, mp_grid, num_wann, M, A, kpb, gpb, eig)
 ```

@@ -208,7 +208,9 @@ post-disentanglement handoff. Ω_I is invariant under this step.
 `algorithm`:
 - `:rcg` — Riemannian Polak–Ribière+ conjugate gradient on the product-of-unitaries manifold,
   parabolic-model line search with Armijo backtracking safeguard, convergence when |ΔΩ| stays
-  below `conv_tol` (default 1e-10 Ų) for `conv_window` (default 3) iterations. Modern default.
+  below `conv_tol` (default 1e-10 Ų) for `conv_window` (default 3) iterations. If the search runs
+  into a zero of a diagonal overlap, where Ω is not smooth, it takes one step that may raise Ω
+  and goes on; the lowest state found is returned. Modern default.
 - `:w90` — Fletcher–Reeves CG with a parabolic line search and a fixed number of iterations
   (convergence is only checked if `conv_window > 1`). Its iterates equal those of `wannier90.x` to
   within rounding, not bit for bit. Use it to compare runs of the two programs.
@@ -325,6 +327,23 @@ end
 
 const RCG_MAX_ROTATION = 1.0      # largest ‖s·d_k/4w_tot‖_F of a trial step, over k
 
+# Ω is not smooth where a diagonal overlap M_nn vanishes: its phase winds around the zero and the
+# gradient grows like 1/|M_nn|. A descent that runs into such a point can only take ever smaller
+# steps, although Ω is not at a minimum (seen for ferromagnetic iron). The search then leaves the
+# point with one step along a gradient without the singular part, whatever that does to Ω, and
+# goes on from there. The best state is kept, so the result is never worse than without the step.
+const RCG_MAX_ESCAPES = 20        # escapes in a row that do not lower the best Ω
+const RCG_ESCAPE_ROTATION = 0.1   # largest rotation of an escape step, as RCG_MAX_ROTATION
+const RCG_SINGULAR_OVERLAP = 0.05 # |M_nn| below which the phase term of the gradient is damped
+
+"Gradient field of Ω with the 1/M_nn of small overlaps replaced by M̄_nn/δ², δ = RCG_SINGULAR_OVERLAP."
+function _regular_gradient(Mrot::Array{ComplexF64,4}, bv::BVectors, centres::Matrix{Float64})
+    return _column_gradient(Mrot) do mnn, n, b, k
+        q = imag(log(mnn)) + _b_dot(bv, b, k, centres, n)
+        bv.wb[b, k] * conj(mnn) * (1 + im * q / max(abs2(mnn), RCG_SINGULAR_OVERLAP^2))
+    end
+end
+
 "Largest Frobenius norm of the generators `d[:, :, k]`."
 _max_generator_norm(d) = maximum(k -> norm(@view d[:, :, k]), axes(d, 3))
 
@@ -361,6 +380,9 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
     history = fill(Inf, max(conv_window, 1))
     converged = false
     iter = 0
+    restart = true                            # next direction: steepest descent
+    best = nothing                            # (U, Mrot, sr) before an escape step
+    escapes = 0
     while iter < num_iter
         iter += 1
         G = ss !== nothing ? ss_gradient(Mrot, bv, ss) :
@@ -374,8 +396,9 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
         end
 
         # Polak–Ribière+ with automatic reset.
-        if iter == 1
+        if restart
             d .= G
+            restart = false
         else
             β = max(0.0, inner(G, G .- G_prev) / inner(G_prev, G_prev))
             d .= G .+ β .* d
@@ -427,7 +450,26 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
             # Line search cannot decrease Ω. With a vanishing slope this *is* convergence
             # (we are at the minimum to within line-search resolution), not a failure.
             converged = abs(slope) < 1e-9
-            break
+            (converged || ss !== nothing || slwf !== nothing) && break
+            # Otherwise the search sits at a zero of an overlap: step away from it.
+            if best === nothing || sr.Ω < best.sr.Ω - conv_tol
+                best = (; U=copy(U), Mrot=copy(Mrot), sr)
+                escapes = 0
+            end
+            escapes += 1
+            escapes > RCG_MAX_ESCAPES && break
+            d .= _regular_gradient(Mrot, bv, sr.centres)
+            sitesym === nothing || symmetrize_gradient!(d, sitesym)
+            sitesym === nothing || symmetrize_rotation!(d, sitesym)
+            gen .= d .* (RCG_ESCAPE_ROTATION / _max_generator_norm(d))
+            apply_rotation!(U, Mrot, kpb, expm_all!(Rbuf, gen))
+            sr = compute_spread(Mrot, bv)
+            push!(omega_trace, sr.Ω)
+            verbose && @info "rcg iter $iter: left a singular point" Ω=sr.Ω
+            step = trial_step
+            fill!(history, Inf)
+            restart = true
+            continue
         end
 
         old_om = sr.Ω
@@ -444,6 +486,11 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
             converged = true
             break
         end
+    end
+
+    if best !== nothing && best.sr.Ω < sr.Ω - conv_tol
+        (; U, Mrot, sr) = best
+        converged = false
     end
 
     # Stengel–Spaldin: the objective drove the minimisation; report the standard MV
