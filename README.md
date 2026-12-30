@@ -14,7 +14,7 @@ It is a separate project, not affiliated with the official [Wannier90](https://w
 project. It is a clean reimplementation from the primary literature and the documented file formats
 ([Origin of the code](docs/src/wannier90-compat.md#Origin-of-the-code)). Every
 feature is validated against reference outputs — see [Validation](docs/src/validation.md) for the methodology and numbers
-(2385 tests; spread components typically reproduce the reference to print precision).
+(2388 tests; spread components typically reproduce the reference to print precision).
 
 ## What's inside
 

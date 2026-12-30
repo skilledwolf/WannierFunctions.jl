@@ -335,6 +335,7 @@ const RCG_MAX_ROTATION = 1.0      # largest ‖s·d_k/4w_tot‖_F of a trial ste
 const RCG_MAX_ESCAPES = 20        # escapes in a row that do not lower the best Ω
 const RCG_ESCAPE_ROTATION = 0.1   # largest rotation of an escape step, as RCG_MAX_ROTATION
 const RCG_SINGULAR_OVERLAP = 0.05 # |M_nn| below which the phase term of the gradient is damped
+const RCG_STATIONARY_SLOPE = 1e-6 # steepest |dΩ/ds| above which a search that stands still is stuck
 
 "Gradient field of Ω with the 1/M_nn of small overlaps replaced by M̄_nn/δ², δ = RCG_SINGULAR_OVERLAP."
 function _regular_gradient(Mrot::Array{ComplexF64,4}, bv::BVectors, centres::Matrix{Float64})
@@ -383,7 +384,9 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
     restart = true                            # next direction: steepest descent
     best = nothing                            # (U, Mrot, sr) before an escape step
     escapes = 0
-    while iter < num_iter
+    settled = false                           # Ω has stopped changing
+    stuck = false                             # the search is at a zero of an overlap
+    while iter < num_iter || settled
         iter += 1
         G = ss !== nothing ? ss_gradient(Mrot, bv, ss) :
             slwf === nothing ? omega_gradient(Mrot, bv, sr.centres) : slwf_gradient(Mrot, bv, slwf)
@@ -393,6 +396,36 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
             converged = true
             iter -= 1
             break
+        end
+        if settled
+            # A minimum, unless the gradient is still large: then the steps are tiny because the
+            # search is stuck at a zero of an overlap.
+            converged = gnorm2 / fourw < RCG_STATIONARY_SLOPE
+            iter -= converged
+            (converged || iter > num_iter) && break
+            settled = false
+            stuck = true
+        end
+        if stuck
+            if best === nothing || sr.Ω < best.sr.Ω - conv_tol
+                best = (; U=copy(U), Mrot=copy(Mrot), sr)
+                escapes = 0
+            end
+            escapes += 1
+            escapes > RCG_MAX_ESCAPES && break
+            d .= _regular_gradient(Mrot, bv, sr.centres)
+            sitesym === nothing || symmetrize_gradient!(d, sitesym)
+            sitesym === nothing || symmetrize_rotation!(d, sitesym)
+            gen .= d .* (RCG_ESCAPE_ROTATION / _max_generator_norm(d))
+            apply_rotation!(U, Mrot, kpb, expm_all!(Rbuf, gen))
+            sr = compute_spread(Mrot, bv)
+            push!(omega_trace, sr.Ω)
+            verbose && @info "rcg iter $iter: left a singular point" Ω=sr.Ω
+            step = trial_step
+            fill!(history, Inf)
+            restart = true
+            stuck = false
+            continue
         end
 
         # Polak–Ribière+ with automatic reset.
@@ -451,24 +484,7 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
             # (we are at the minimum to within line-search resolution), not a failure.
             converged = abs(slope) < 1e-9
             (converged || ss !== nothing || slwf !== nothing) && break
-            # Otherwise the search sits at a zero of an overlap: step away from it.
-            if best === nothing || sr.Ω < best.sr.Ω - conv_tol
-                best = (; U=copy(U), Mrot=copy(Mrot), sr)
-                escapes = 0
-            end
-            escapes += 1
-            escapes > RCG_MAX_ESCAPES && break
-            d .= _regular_gradient(Mrot, bv, sr.centres)
-            sitesym === nothing || symmetrize_gradient!(d, sitesym)
-            sitesym === nothing || symmetrize_rotation!(d, sitesym)
-            gen .= d .* (RCG_ESCAPE_ROTATION / _max_generator_norm(d))
-            apply_rotation!(U, Mrot, kpb, expm_all!(Rbuf, gen))
-            sr = compute_spread(Mrot, bv)
-            push!(omega_trace, sr.Ω)
-            verbose && @info "rcg iter $iter: left a singular point" Ω=sr.Ω
-            step = trial_step
-            fill!(history, Inf)
-            restart = true
+            stuck = true
             continue
         end
 
@@ -483,10 +499,14 @@ function _localize_rcg(U0::Array{ComplexF64,3}, Mrot0::Array{ComplexF64,4}, bv::
         history = circshift(history, -1)
         history[end] = sr.Ω - old_om
         if iter >= conv_window && all(h -> abs(h) <= conv_tol, history)
-            converged = true
-            break
+            settled = true
+            if ss !== nothing || slwf !== nothing
+                converged = true
+                break
+            end
         end
     end
+    iter = min(iter, num_iter)
 
     if best !== nothing && best.sr.Ω < sr.Ω - conv_tol
         (; U, Mrot, sr) = best

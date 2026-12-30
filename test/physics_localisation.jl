@@ -240,20 +240,27 @@ end
 # ---------------------------------------------------------------------------
 @testset "default optimiser: leaves the points where a diagonal overlap vanishes" begin
     # Fact: when all bands of a model of point orbitals are taken, the orbitals themselves are the
-    # maximally localised functions and Ω = 0. From these six random gauges a pure descent stops
-    # at Ω between 7 and 18 Ų, at a zero of an M_nn, where the phase winds and Ω is not smooth.
-    # Rounding decides which way such a point is left, so one of the six may end elsewhere.
+    # maximally localised functions and Ω = 0. A pure descent from random gauges often stops far
+    # above, at a zero of an M_nn, where the phase winds and Ω is not smooth. Rounding decides which
+    # way such a point is left, so only the statistics over 12 starts are the same on all machines.
     N, norb = (4, 4, 1), 2
     d = tb_data(TRICLINIC, [0.13 -0.2; 0.05 0.27; 0.1 -0.15], generic_hops(norb), N)
     bv = tb_model(d, 1:norb, Matrix{ComplexF64}(I, norb, norb)).bvectors
-    runs = map((3, 4, 5, 8, 9, 12)) do seed
+    runs = map(1:12) do seed
         U = stack(X -> W.expm_antiherm(2X), eachslice(generators(norb, prod(N), seed); dims=3))
         localize(U, rotate_overlaps(d.M, U, d.kpb), bv)
     end
-    @test count(r -> r.converged && abs(r.spread.Ω) < 1e-7, runs) >= 5
-    # The result is the lowest state that the search has seen, and Ω rises only in escape steps.
+    # Every run that reports convergence is at a stationary point.
+    gradient(r) = norm(W.omega_gradient(r.Mrot, bv, r.spread.centres))
+    @test count(r -> r.converged, runs) >= 9
+    @test all(r -> gradient(r) < 1e-2, filter(r -> r.converged, runs))
+    # The runs that met a singular point (Ω rises only in the step away from it) end lower.
+    rise(r) = findfirst(>(1e-9), diff(r.omega_trace))
+    escaped = filter(r -> rise(r) !== nothing, runs)
+    @test length(escaped) >= 2
     @test all(r -> r.spread.Ω <= minimum(r.omega_trace) + 1e-9, runs)
-    @test all(r -> 1 <= count(>(1e-9), diff(r.omega_trace)) < 20, runs)
+    @test count(r -> r.spread.Ω < r.omega_trace[rise(r)] - 1, escaped) >= length(escaped) / 2
+    @test count(r -> abs(r.spread.Ω) < 1e-7, runs) >= 9
 end
 
 # ---------------------------------------------------------------------------

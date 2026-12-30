@@ -24,7 +24,7 @@ Three classes of oracle, in decreasing order of strength:
    current, real part), the same tight-binding model is evaluated by an independent code (WannierBerri)
    and the results compared, with the agreement level and its limiting factor stated.
 
-The suite has 2385 tests in twelve files (count of 30 December 2026; one more is marked as skipped).
+The suite has 2388 tests in twelve files (count of 30 December 2026; one more is marked as skipped).
 Tests degrade gracefully: cases needing the reference clone or optional tools skip rather
 than fail.
 
@@ -132,7 +132,6 @@ DFTK computes directly at three or four k-points between the mesh points.
 | GaAs with spin–orbit coupling, 28 valence bands with Ga 3d, norm-conserving | band error 0.27 eV on 4×4×4 and 0.13 eV on 6×6×6 |
 | bcc Fe, PAW, 13 functions per spin (3s, 3p, s–d) | reversing the moment swaps the two channels (Ω_I to 10⁻⁴ Ų); on 6×6×6 the bands up to 0.5 eV above the Fermi level agree within 0.02 eV for both spins |
 
-Entangled bands of a magnetic metal have several spread minima. For Fe the band error between mesh
-points rises to 0.2 eV in a poorer minimum, so compare a few settings of `scdm_mu` and `scdm_sigma` and
-take the lowest Ω. Spinor wavefunctions together with ultrasoft or PAW have not been tested.
-
+For Fe spin up, three settings of `scdm_mu` and `scdm_sigma` end at slightly different spreads (4.723 to
+4.738 Ų) and all agree with DFTK within 0.03 eV. Spinor wavefunctions together with ultrasoft or PAW have
+not been tested.
