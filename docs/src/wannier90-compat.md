@@ -32,7 +32,7 @@ Keyword semantics that the user guide does not spell out:
   `-C-dos-D0` works); task lists split on `+`.
 - The global interpolation mesh keyword is `kmesh`; module-specific `*_kmesh` override it.
 - `kubo_eigval_max` defaults to `dis_froz_max + 2/3` when a frozen window exists, else
-  `max(ε) + 2/3`.
+  `max(ε) + 2/3`; `gyrotropic_eigval_max` has the same default.
 - BoltzWann's TDF energy window is the **disentanglement window** ± 0.2 eV; its DOS range
   defaults to the eigenvalue range ± 0.6667 eV.
 - `dis_proj_min/dis_proj_max` (PDWF): `proj_min` is the *pool* threshold (discard below),
@@ -65,8 +65,21 @@ Everything on this list is deliberate and documented; nothing else is known to d
   (even k-mesh along the chain) is shared by its two images, and the imaginary part of H(R) is
   kept. `wannier90.x` counts the element fully at both images and drops the imaginary part, which
   changes the bands of the chain, so `_htB.dat`, `_qc.dat` and `_dos.dat` can differ.
-- **Ryoo SHC with `shc_gamma = 2, 3`** — the results of `postw90.x` differ, because spin
-  components appear to be mixed there. Results agree for `shc_gamma = 1`.
+- **Ryoo SHC with `shc_gamma = 2, 3`** — the results of `postw90.x` 4.0.4 differ. On a tight-binding
+  model whose spin Hall conductivity is known exactly, our values converge to the exact ones
+  with the ab-initio mesh for all three spin directions; those of `postw90.x` do so for
+  `shc_gamma = 1` only (example for `shc_gamma = 3`: exact 14.85, here 14.85, `postw90.x` −15.0).
+- **Orbital magnetisation with `transl_inv_full`** — on the same kind of model our value converges
+  to the exact one, and that of `postw90.x` 4.0.4 (with `use_ws_distance`) keeps a small constant
+  offset (2·10⁻³ μ_B). The default scheme agrees.
+- **Spin part of the natural optical activity** (`gyrotropic_task = -NOA-spin`) — `postw90.x` 4.0.4
+  prints zero for the components yzz, xyy and zxx, and other components differ. Our tensor agrees
+  with the optical response calculated at finite wave vector. The orbital part agrees.
+- **Energy and frequency grids** — the step from the input is kept, and the grid ends at the last point
+  below the maximum. `postw90.x` stretches the step so that the last point is the maximum. The two are
+  the same if the range is a multiple of the step.
+- **`spin_decomp`** works for the density of states. The spin-resolved columns of the Kubo and BoltzWann
+  files are not written; the driver prints a warning.
 - **Stengel–Spaldin functional**: the SS objective surface is a near-flat valley, so the
   *stopping point* depends on the convergence criterion even between two `wannier90.x` runs
   (13.845 vs 13.312 Å² on the reference test with different `conv_tol`). We validate state

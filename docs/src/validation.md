@@ -24,7 +24,7 @@ Three classes of oracle, in decreasing order of strength:
    current, real part), the same tight-binding model is evaluated by an independent code (WannierBerri)
    and the results compared, with the agreement level and its limiting factor stated.
 
-The suite has 2321 tests in twelve files (count of 30 December 2026; one more is marked as skipped).
+The suite has 2376 tests in twelve files (count of 30 December 2026; one more is marked as skipped).
 Tests degrade gracefully: cases needing the reference clone or optional tools skip rather
 than fail.
 
@@ -98,13 +98,16 @@ built in memory (they also run in CI, without the reference files). Deliberate e
 | Optical conductivity | f-sum rule, Kramers–Kronig relations, σ_A(0) = anomalous Hall |
 | Gyrotropic, shift and injection currents | sums over states; finite differences of eigenvectors; golden rule for two localised orbitals; quantised circular photogalvanic effect of Weyl points |
 | Boltzmann transport, DOS | closed forms of the tight-binding chain; Sommerfeld expansion, Mott formula, Wiedemann–Franz law |
+| Natural optical activity, orbital and spin part | Kubo response at finite wave vector (sign, prefactor, all nine components) |
+| Operators from `.mmn`, `.spn`, `.uHu`, `.sHu`, `.sIu` files | files of a model whose bands span the full space: spin Hall conductivity (Qiao, Ryoo, all spin directions) and orbital magnetisation converge to the exact values as the square of the mesh spacing |
+| Symmetry-adapted functions | inversion, cubic rotation group with p orbitals, and a group with a screw axis, with disentanglement; spreads of the last two equal to `wannier90.x` to 10⁻⁶ Å² |
 | k·p, velocities | exact bands and finite differences |
 | Tetrahedron weights | quadrature and closed forms |
 | Ballistic transport | recursive Green functions; number of open channels |
 
-Not covered this way: the spin part of the natural optical activity, one term of the Qiao spin Hall
-formula that vanishes in every model with a known answer, and symmetry-adapted functions beyond
-inversion.
+Some terms vanish in every model with a known answer (the leak term of the Qiao spin Hall formula) or
+exist only for a disentangled subspace. For these, `postw90.x` 4.0.4 was run on synthetic input files of
+a spin-orbit model (six bands, four Wannier functions), and its numbers are stored in the tests.
 
 ## Beyond-parity features
 

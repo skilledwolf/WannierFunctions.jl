@@ -12,8 +12,8 @@ using StaticArrays
         -> (; kpts, coords, bands, curv, morb, shc)
 
 Grid k(i,j) = corner + (i/N1)·b1 + (j/N2)·b2 (fractional; i = 0..N1 fastest). `coords` are the
-2-D Cartesian coordinates in the slice plane (Å⁻¹). `m` is a `BerryModel` (bands, curv),
-`MorbModel` (morb), or `ShcModel` (shc). Conventions match postw90's kslice files: `curv` is
+Cartesian components of k along b1 and, in the slice plane, perpendicular to it (Å⁻¹). `m` is a
+`BerryModel` (bands, curv), `MorbModel` (morb), or `ShcModel` (shc). Conventions match postw90's kslice files: `curv` is
 **−**(J0+J1+J2), `morb` the LVTS12 integrand −(G + H − 2E_F·F)/2 in eV·Ų, `shc` the
 fermi-summed Ω^{spin γ}_{αβ} with fixed smearing `smr_width`. `curvature=true` is a legacy
 alias for adding `:curv` to `tasks`.
@@ -46,7 +46,7 @@ function kslice(m::Union{BerryModel,MorbModel,ShcModel};
     ê1 = e1c / norm(e1c)
     e2p = e2c - dot(e2c, ê1) * ê1
     ê2 = e2p / norm(e2p)
-    coords = [(dot(bm.lattice.B * (k - c), ê1), dot(bm.lattice.B * (k - c), ê2)) for k in kpts]
+    coords = [(dot(bm.lattice.B * k, ê1), dot(bm.lattice.B * k, ê2)) for k in kpts]
 
     np = length(kpts)
     nw = num_wann(bm)

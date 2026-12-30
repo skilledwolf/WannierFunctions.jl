@@ -104,9 +104,10 @@ function _pw_freq_max(win::WinInput, fermis, eig)
     return maximum(eig) - minimum(eig) + 2.0 / 3.0
 end
 
-"postw90's kubo_eigval_max default: the frozen-window top + 2/3, else max eigenvalue + 2/3."
-function _pw_eigval_max(raw, win::WinInput, eigmax::Float64)
-    haskey(raw, "kubo_eigval_max") && return parse_f64(split(raw["kubo_eigval_max"])[1])
+"`<prefix>_eigval_max`; by default the frozen-window top + 2/3, else max eigenvalue + 2/3."
+function _pw_eigval_max(raw, prefix::AbstractString, win::WinInput, eigmax::Float64)
+    key = prefix * "_eigval_max"
+    haskey(raw, key) && return parse_f64(split(raw[key])[1])
     win.dis_froz_max != -Inf && return win.dis_froz_max + 2.0 / 3.0
     return eigmax + 2.0 / 3.0
 end
@@ -274,7 +275,11 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
         return ShcModel(seedname; kw...)
     end
     smr_kubo = _pw_smearing(raw, "kubo_")
-    emax_kubo = _pw_eigval_max(raw, win, eigmax)
+    emax_kubo = _pw_eigval_max(raw, "kubo", win, eigmax)
+    _getbool(raw, "spin_decomp", false) &&
+        ((_getbool(raw, "berry", false) && occursin("kubo", lowercase(get(raw, "berry_task", "")))) ||
+         _getbool(raw, "boltzwann", false)) &&
+        @warn "spin_decomp is only implemented for dos: no spin columns in the kubo and boltzwann files"
     # components of σ^{spin γ}_{αβ}, spin axis (degrees) and electrons per state
     shc_dirs = (γ=_getint(raw, "shc_gamma", 3), α=_getint(raw, "shc_alpha", 1),
                 β=_getint(raw, "shc_beta", 2))
@@ -333,7 +338,7 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
                                w_thr=_getfloat(raw, "sc_w_thr", 5.0),
                                eta_corr=_getbool(raw, "sc_use_eta_corr", true),
                                eigval_max=emax_kubo, smr_kubo...)
-            write_shift_current(seedname, freqs, sc)
+            write_shift_current(seedname, freqs, sc.sc)
             say("  * $(seedname)-sc_*.dat")
         end
         if "shc" in tasks
@@ -380,7 +385,8 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
         gtasks = Tuple(sym for (key, sym) in (("-d0", :D0), ("-dw", :Dw), ("-c", :C),
                                               ("-k", :K), ("-noa", :NOA), ("-dos", :dos))
                        if occursin(key, ts))
-        m = isfile(seedname * ".uHu") ? mm() : bm()
+        with_spin = occursin("-spin", ts)          # spin parts of K and NOA, from the .spn file
+        m = :K in gtasks ? mm() : bm()
         # integration box: b1/b2/b3 rows (fractional) around gyrotropic_box_center
         box = Matrix{Float64}(I, 3, 3)
         for (r, key) in enumerate(("gyrotropic_box_b1", "gyrotropic_box_b2", "gyrotropic_box_b3"))
@@ -399,10 +405,11 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
                                                _getfloat(raw, "smr_max_arg", 5.0)),
                          box=box, box_corner=corner,
                          degen_thresh=_getfloat(raw, "gyrotropic_degen_thresh", 0.0),
-                         eigval_max=_getfloat(raw, "gyrotropic_eigval_max", Inf),
+                         eigval_max=_pw_eigval_max(raw, "gyrotropic", win, eigmax),
+                         spin=with_spin ? SpinModel(seedname) : nothing,
                          band_list=(haskey(raw, "gyrotropic_band_list") ?
                                     parse_range_list(raw["gyrotropic_band_list"]) : nothing))
-        write_gyrotropic(seedname, res; tasks=gtasks, spin=isfile(seedname * ".spn"))
+        write_gyrotropic(seedname, res; tasks=gtasks, spin=with_spin)
         say("  * $(seedname)-gyrotropic-*.dat")
     end
 
@@ -468,8 +475,8 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
         res = kslice(m;
                      corner=(haskey(raw, "kslice_corner") ?
                              parse_f64.(split(raw["kslice_corner"])) : [0.0, 0.0, 0.0]),
-                     b1=parse_f64.(split(raw["kslice_b1"])),
-                     b2=parse_f64.(split(raw["kslice_b2"])),
+                     b1=parse_f64.(split(get(raw, "kslice_b1", "1 0 0"))),
+                     b2=parse_f64.(split(get(raw, "kslice_b2", "0 1 0"))),
                      mesh=mesh2, tasks=stasks, shc_dirs..., eigval_max=emax_kubo,
                      smr_width=(:shc in stasks ? _pw_path_width(smr_kubo) : 0.0),
                      fermi_energy=(isempty(fermis) ? nothing : fermis[1]),

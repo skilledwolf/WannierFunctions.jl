@@ -288,6 +288,112 @@ end
 package_models(tb::TightBinding) = package_models(tb.lattice, native_operators(tb)...)
 
 # ---------------------------------------------------------------------------------------------
+# From ab initio matrix elements to operators: the input files of a run (.mmn, .eig, .chk, .spn,
+# .uHu, .sHu, .sIu) written for a spin-orbit tight-binding model, read back by the package.
+# ---------------------------------------------------------------------------------------------
+
+"Spin-orbit model without symmetry: pairs (up, down) of point-like orbitals, S = Pauli matrices."
+function spin_orbit_model(τ, onsite; A=[3.1 0.4 0.2; 0.3 2.7 -0.5; -0.2 0.6 3.4], hop=0.35)
+    np = length(onsite)
+    # fixed numbers, the same for every Julia version
+    fixed(i...) = sin(12.9898 * sum(i .* (1.0, 7.31, 3.77, 5.13)) + 4.1) +
+                  cos(78.233 * sum(i .* (0.37, 1.91, 2.63, 0.71)))
+    half = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, -1, 0), (0, 1, 1)]
+    Rs = [half; [.-R for R in half[2:end]]]
+    H = zeros(ComplexF64, 2np, 2np, length(Rs))
+    S = zeros(ComplexF64, 2np, 2np, length(Rs), 3)
+    for (ir, R) in enumerate(half)
+        X = [hop * complex(fixed(i, j, ir, 1), fixed(i, j, ir, 2)) for i in 1:2np, j in 1:2np]
+        ir == 1 && (X = (X + X') / 2 + Diagonal(repeat(onsite, inner=2)))
+        H[:, :, ir] = X
+        ir > 1 && (H[:, :, length(half)+ir-1] = X')
+    end
+    for (γ, σ) in enumerate((ComplexF64[0 1; 1 0], ComplexF64[0 -im; im 0], ComplexF64[1 0; 0 -1]))
+        S[:, :, 1, γ] = kron(Matrix(I, np, np), σ)
+    end
+    lattice = WF.Lattice(A)
+    return TightBinding(lattice, repeat([lattice.A * SVector{3}(t) for t in τ], inner=2), Rs, H, S)
+end
+
+fortran_record(io, x) = (b = reinterpret(UInt8, vec(x)); write(io, Int32(length(b)), b, Int32(length(b))))
+
+"""
+Input files `seed.*` for the lowest `nb` bands on the mesh `N`, with Wannier functions that are the
+Löwdin-orthonormalised projections of the first `nw` orbitals. `keywords` go into the .win file.
+"""
+function write_ab_initio(seed, tb::TightBinding, N; nb, nw, keywords="")
+    A, no = tb.lattice.A, num_orbitals(tb)
+    ks = [SVector(i / N[1], j / N[2], l / N[3]) for i in 0:N[1]-1 for j in 0:N[2]-1 for l in 0:N[3]-1]
+    nk = length(ks)
+    kpb, gpb, _ = WF.mesh_neighbours(ks, tb.lattice, N)
+    nn = size(kpb, 1)
+    σ = [tb.S[:, :, 1, γ] for γ in 1:3]
+    H = [sum(cispi(2 * dot(k, SVector(R))) * tb.H[:, :, ir] for (ir, R) in enumerate(tb.Rs)) for k in ks]
+    F = eigen.(Hermitian.(H))
+    C = [f.vectors[:, 1:nb] for f in F]
+    # e^{−ib·r} |u_{k+b}⟩ in the orbital basis
+    b(n, k) = tb.lattice.B * (ks[kpb[n, k]] + SVector{3}(gpb[:, n, k]) - ks[k])
+    Cb = [Diagonal([cis(-dot(b(n, k), t)) for t in tb.τ]) * C[kpb[n, k]] for n in 1:nn, k in 1:nk]
+    M = stack(C[k]' * Cb[n, k] for n in 1:nn, k in 1:nk)
+    V = [(f = svd(c[1:nw, :]'); f.U * f.Vt) for c in C]
+
+    write(seed * ".win", """
+        num_bands = $nb
+        num_wann = $nw
+        spinors = true
+        spn_formatted = true
+        begin unit_cell_cart
+        ang
+        $(join((join(A[:, i], " ") for i in 1:3), "\n"))
+        end unit_cell_cart
+        begin atoms_frac
+        H 0 0 0
+        end atoms_frac
+        mp_grid = $(join(N, " "))
+        begin kpoints
+        $(join((join(k, " ") for k in ks), "\n"))
+        end kpoints
+        $keywords
+        """)
+    write(seed * ".eig", join("$n $k $(F[k].values[n])\n" for k in 1:nk for n in 1:nb))
+    pairs(X) = join("$(real(z)) $(imag(z))\n" for z in X)
+    write(seed * ".mmn", "overlaps\n$nb $nk $nn\n" *
+          join("$k $(kpb[n, k]) $(join(gpb[:, n, k], " "))\n" * pairs(M[:, :, n, k])
+               for k in 1:nk for n in 1:nn))
+    s = [C[k]' * σ[γ] * C[k] for γ in 1:3, k in 1:nk]
+    write(seed * ".spn", "spin\n$nb $nk\n" *
+          join(pairs(s[γ, k][n, m] for γ in 1:3) for k in 1:nk for m in 1:nb for n in 1:m))
+    header = Vector{UInt8}(rpad("matrix elements", 60))
+    open(seed * ".uHu", "w") do io
+        fortran_record(io, header)
+        fortran_record(io, Int32[nb, nk, nn])
+        for k in 1:nk, b2 in 1:nn, b1 in 1:nn
+            fortran_record(io, permutedims(Cb[b1, k]' * H[k] * Cb[b2, k]))
+        end
+    end
+    for (name, O) in ((".sHu", H), (".sIu", fill(Matrix{ComplexF64}(I, no, no), nk)))
+        open(seed * name, "w") do io
+            fortran_record(io, header)
+            fortran_record(io, Int32[nb, nk, nn])
+            for k in 1:nk, n in 1:nn, γ in 1:3
+                fortran_record(io, permutedims(C[k]' * σ[γ] * O[k] * Cb[n, k]))
+            end
+        end
+    end
+
+    U = stack(V)
+    bv = WF.build_bvectors(KGrid(ks, N), tb.lattice, kpb, gpb)
+    Mrot = rotate_overlaps(M, U, kpb)
+    spread = compute_spread(Mrot, bv)
+    full = nb == nw
+    write_chk(seed * ".chk", Checkpoint(rpad("test", 33), Int[], Matrix(A), Matrix(tb.lattice.B),
+        reduce(hcat, ks), N, nn, "postwann", !full, full ? NaN : spread.ΩI,
+        full ? nothing : trues(nb, nk) |> Matrix, full ? nothing : fill(nb, nk), full ? nothing : U,
+        full ? U : stack(fill(Matrix{ComplexF64}(I, nw, nw), nk)), Mrot, spread.centres, spread.spreads))
+    return seed
+end
+
+# ---------------------------------------------------------------------------------------------
 # Peierls substitution on a magnetic supercell (2D rectangular models): thermodynamic ground
 # truth for the Hall conductivity (Streda) and the orbital magnetisation. Electron charge −e.
 # ---------------------------------------------------------------------------------------------
@@ -597,22 +703,26 @@ end
 end
 
 @testset "Natural optical activity against the finite-q Kubo response" begin
-    # Independent route: ε_ab(q,ω) = ε_ab(ω) + i γ_abc q_c with ε = 1 + iσ/(ε₀ω). For a
-    # tight-binding model coupled by Peierls phases the current vertex between k − q/2 and
-    # k + q/2 is (e/ħ) ∂_aH(k) up to O(q²), hence
+    # Independent route: ε_ab(q,ω) = ε_ab(ω) + i γ_abc q_c with ε = 1 + iσ/(ε₀ω) for fields
+    # e^{i(q·r − ωt)} (TAS17 Eqs. A1, C5, C9). For a tight-binding model coupled by Peierls phases the
+    # current vertex between k − q/2 and k + q/2 is (e/ħ) ∂_aH(k) up to O(q²). The Zeeman coupling
+    # μ_B σ·B (electrons, g = 2) adds i(ħ²/2m) Σ_jc ε_jca q_c σ_j to ∂_aH. Hence
     #   γ_abc = (e²/ε₀)(i/ω²) ∂/∂q_c ⟨Σ_nm (f_n − f_m) M^a_mn* M^b_mn/(E_n(k−q/2) − E_m(k+q/2) + ω)⟩/V,
-    # M^a_mn = ⟨u_m,k+q/2|∂_aH(k)|u_n,k−q/2⟩; the q-derivative is a central difference. The
+    # M^a_mn = ⟨u_m,k+q/2|vertex_a|u_n,k−q/2⟩; the q-derivative is a central difference. The
     # package returns the part antisymmetric in (a,b), TAS17 Eq. C12 (insulator, ω in the gap).
-    A = [3.1 0.4 0.2; 0.3 2.7 -0.5; -0.2 0.6 3.4]
-    tb = random_model(MersenneTwister(21), 4; A, hop=0.6, onsite=[0.0, 0.4, 7.0, 7.6])
-    mesh, μ, ω, δq = (14, 14, 14), 3.4, 2.0, 2e-3
-    function response(q)
+    tb = spin_orbit_model(([0.05, -0.08, 0.3], [-0.27, 0.11, 0.03]), [0.0, 8.0]; hop=0.15)
+    mesh, μ, ω, δq = (12, 12, 12), 4.0, 2.0, 2e-3
+    zeeman = 1e20 * WF.HBAR_SI^2 / (2 * WF.ELEC_MASS_SI * WF.ELEM_CHARGE_SI)            # eV·Å²
+    ε(i, j, l) = (i - j) * (j - l) * (l - i) / 2
+    function response(q, spin)
         return mesh_average(mesh) do kf
             k = tb.lattice.B * kf
-            dH = bloch_matrices(tb, k)[2]
+            _, dH, _, S = bloch_matrices(tb, k)
+            vertex = [dH[a] + spin * zeeman * im * sum(ε(j, c, a) * q[c] * S[j] for j in 1:3, c in 1:3)
+                      for a in 1:3]
             lower = eigen(Hermitian(bloch_matrices(tb, k - q / 2)[1]))
             upper = eigen(Hermitian(bloch_matrices(tb, k + q / 2)[1]))
-            M = [upper.vectors' * dH[a] * lower.vectors for a in 1:3]
+            M = [upper.vectors' * v * lower.vectors for v in vertex]
             out = zeros(ComplexF64, 3, 3)
             for n in 1:4, m in 1:4
                 df = (n <= 2) - (m <= 2)
@@ -624,16 +734,25 @@ end
         end
     end
     scale = 1e10 * WF.ELEM_CHARGE_SI / (WF.cell_volume(tb.lattice) * WF.EPS0_SI)     # Å
-    γ = zeros(ComplexF64, 3, 3, 3)
-    for c in 1:3
-        q = SVector{3,Float64}(ntuple(i -> i == c ? δq : 0.0, 3))
-        γ[:, :, c] = scale * im / ω^2 .* (response(q) - response(-q)) ./ (2δq)
+    function finite_q(spin)
+        γ = zeros(ComplexF64, 3, 3, 3)
+        for c in 1:3
+            q = SVector{3,Float64}(ntuple(i -> i == c ? δq : 0.0, 3))
+            γ[:, :, c] = scale * im / ω^2 .* (response(q, spin) - response(-q, spin)) ./ (2δq)
+        end
+        return [(γ[a, b, c] - γ[b, a, c]) / 2 for (a, b) in AXIAL, c in 1:3]
     end
-    ref = [(γ[a, b, c] - γ[b, a, c]) / 2 for (a, b) in AXIAL, c in 1:3]
-    @test maximum(abs, imag.(ref)) < 1e-12
-    res = gyrotropic(package_models(tb).berry; tasks=(:NOA,), fermi_energies=[μ], freqs=[ω],
-                     kmesh=mesh, smr_width=1e-9)
-    @test res.NOA_orb[:, :, 1, 1] ≈ real.(ref) atol = 1e-3 * maximum(abs, ref)
+    orbital = finite_q(false)
+    spin = finite_q(true) - orbital
+    @test maximum(abs, imag.(orbital)) < 1e-12
+    models = package_models(tb)
+    levels = [band_data(tb, kf).E for kf in mesh_points((6, 6, 6))]
+    @test minimum(E -> E[3] - E[2], levels) > 1.2ω && all(E -> E[2] < μ < E[3], levels)
+    res = gyrotropic(models.berry; tasks=(:NOA,), fermi_energies=[μ], freqs=[ω], kmesh=mesh,
+                     smr_width=1e-9, spin=models.spin)
+    @test res.NOA_orb[:, :, 1, 1] ≈ real.(orbital) atol = 1e-3 * maximum(abs, orbital)
+    @test res.NOA_spn[:, :, 1, 1] ≈ real.(spin) atol = 3e-3 * maximum(abs, spin)
+    @test maximum(abs, spin) > 0.05 * maximum(abs, orbital)
 end
 
 @testset "Tetrahedron weights against closed forms" begin
@@ -774,7 +893,11 @@ end
         @test shc.shc[p] ≈ ref.shc rtol = 1e-9
     end
     @test path.xvals[end] ≈ norm(tb.lattice.B * (segments[1][2] - segments[1][1])) rtol = 1e-12
-    @test slice.coords[2][1] ≈ norm(tb.lattice.B * (slice.kpts[2] - slice.kpts[1])) rtol = 1e-12
+    # in-plane coordinates of k itself: x along b1, and distances are those of reciprocal space
+    @test slice.coords[2][1] - slice.coords[1][1] ≈
+          norm(tb.lattice.B * (slice.kpts[2] - slice.kpts[1])) rtol = 1e-12
+    @test slice.coords[1][1] ≈
+          dot(tb.lattice.B * slice.kpts[1], normalize(tb.lattice.B * SVector(0.5, 0.1, 0.0))) rtol = 1e-12
 
     # Symmetry reduction. Orbitals at the origin with angular momenta 0, 1, 2 about z and
     # H(gR) = D(g) H(R) D(g)† for the fourfold rotations: the curvature is a pseudovector
@@ -808,6 +931,88 @@ end
     @test_throws ErrorException anomalous_hall_sym(berry, group; fermi_energy=0.3, kmesh=(8, 6, 6))
     # of the 48 cubic operations only these four leave the pseudovector field invariant
     @test nsym(WF._pseudovector_subgroup(berry, cubic_point_group(), (4, 4, 4), 0.3)) == 4
+end
+
+@testset "Operators from .spn, .uHu, .sHu, .sIu files against the exact ones" begin
+    # Exact fact: if the bands span the whole orbital space, the Wannier functions are the point-like
+    # orbitals and every operator is known in closed form (`package_models`). The operators
+    # assembled from files differ only by the finite difference in b, an error of O(1/N²).
+    tb = spin_orbit_model(([0.05, -0.08, 0.1], [-0.07, 0.11, 0.03]), [0.0, 1.0])
+    exact = package_models(tb)
+    levels, mesh = [0.0, 0.4, 0.8, 1.2], (5, 5, 5)
+    spin_hall(m, (γ, α, β)) = shc_fermiscan(m; fermi_energies=levels, kmesh=mesh, γ, α, β,
+                                            adaptive=false, smr_width=0.1)
+    components = ((1, 2, 3), (2, 1, 3), (3, 1, 2))      # every spin direction has its own operators
+    moment(m) = reduce(hcat, [orbital_magnetisation(m; fermi_energy=μ, kmesh=mesh) for μ in levels])
+    deviations = map((4, 6)) do N
+        seed = write_ab_initio(joinpath(mktempdir(), "X"), tb, (N, N, N); nb=4, nw=4,
+                               keywords="use_ws_distance = true")
+        models = (ShcModel(seed), ShcRyooModel(seed), ShcRyooModel(seed; transl_inv_full=true))
+        dev = Dict{Any,Float64}()
+        for (n, m) in enumerate(models), c in components
+            ref = spin_hall(exact.ryoo, c)
+            dev[(n, c)] = maximum(abs, spin_hall(m, c) - ref) / maximum(abs, ref)
+        end
+        for full in (false, true)
+            dev[(:morb, full)] = maximum(abs, moment(MorbModel(seed; transl_inv_full=full)) - moment(exact.morb))
+        end
+        S = SpinModel(seed)
+        @test spin_moment(S; fermi_energy=0.4, kmesh=mesh).moment ≈
+              spin_moment(exact.spin; fermi_energy=0.4, kmesh=mesh).moment atol = 1e-10
+        dev
+    end
+    for (key, coarse) in deviations[1]
+        # the translation-invariant scheme has a larger error of the same order
+        invariant = key[1] == 3 || key == (:morb, true)
+        @test deviations[2][key] < (invariant ? 0.1 : 0.01)
+        @test 1.8 < coarse / deviations[2][key] < 3.0                 # (6/4)² = 2.25
+    end
+end
+
+@testset "Operators of a disentangled subspace: spin parts, leak term, postw90 driver" begin
+    # Here the Wannier functions span part of the bands only, so σH is not σ times H inside the
+    # Wannier space, and the leak term of the Qiao method counts. Reference: postw90.x 4.0.4 run on these
+    # files. The driver must give what the functions give (spin parts of K and NOA included).
+    tb = spin_orbit_model(([0.1, -0.2, 0.25], [-0.2, 0.15, 0.05], [0.3, 0.1, -0.1], [-0.1, -0.3, 0.2]),
+                          [0.0, 0.6, 3.0, 5.0])
+    seed = write_ab_initio(joinpath(mktempdir(), "X"), tb, (4, 4, 4); nb=6, nw=4, keywords="""
+        use_ws_distance = false
+        fermi_energy = 0.6
+        berry = true
+        berry_task = sc-shc
+        berry_kmesh = 6 6 6
+        kubo_freq_max = 2.0
+        kubo_freq_step = 0.5
+        kubo_adpt_smr = false
+        kubo_smr_fixed_en_width = 0.1
+        shc_method = qiao
+        shc_gamma = 2
+        shc_alpha = 1
+        shc_beta = 3
+        gyrotropic = true
+        gyrotropic_task = -K-NOA-spin
+        gyrotropic_kmesh = 6 6 6
+        gyrotropic_freq_max = 0.2
+        gyrotropic_freq_step = 0.1
+        gyrotropic_smr_fixed_en_width = 0.1
+        """)
+    postw90_main(seed; verbose=false)
+    numbers(name) = [parse.(Float64, split(l)) for l in readlines(seed * name)
+                     if !isempty(strip(l)) && !startswith(strip(l), "#")]
+    @test numbers("-shc-fermiscan.dat")[1][3] ≈ 59.829468 rtol = 1e-6
+    @test [row[2] for row in numbers("-sc_xyz.dat")[2:end]] ≈
+          [0.76116507e-5, -0.14935249e-4, 0.89871650e-5, 0.28044163e-5] rtol = 1e-6
+    @test numbers("-gyrotropic-K_spin.dat")[1][3:end] ≈
+          [0.411926e-5, -0.215693e-5, -0.570297e-5, -0.329323e-5, 0.421101e-5, -0.135608e-5,
+           -0.120506e-5, 0.334176e-5, -0.200142e-5] rtol = 1e-5
+    @test numbers("-gyrotropic-NOA_orb.dat")[2][3:end] ≈
+          [3.47192, -9.01999, -13.1742, -34.4236, -6.20109, 13.8794, 18.8089, 4.30792, -5.79377] rtol = 1e-5
+    # The spin part of NOA has no such reference (postw90.x leaves out half of the spin matrix), but the
+    # test against the finite-q response above.
+    res = gyrotropic(MorbModel(seed); tasks=(:NOA,), fermi_energies=[0.6],
+                     freqs=[0.1], kmesh=(6, 6, 6), smr_width=0.1, spin=SpinModel(seed))
+    @test numbers("-gyrotropic-NOA_spin.dat")[2][5] ≈ res.NOA_spn[3, 3, 1, 1] rtol = 1e-5
+    @test abs(res.NOA_spn[3, 3, 1, 1]) > 1e-3
 end
 
 end # module
