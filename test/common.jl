@@ -39,3 +39,6 @@ function b1_matrix(bv::WannierFunctions.BVectors, k::Int)
     return S
 end
 
+# Some tests draw random matrices; the same ones in every run make a failure reproducible.
+using Random
+Random.seed!(20261230)

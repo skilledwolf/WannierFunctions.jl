@@ -176,6 +176,8 @@ end
     inj(bm) = injection_current(bm; freqs = [0.5, 1.0, 1.5], fermi_energy = 0.1,
                                 kmesh = (6, 6, 6), smr_width = 0.2)
     swap_bc(η) = permutedims(η, (1, 3, 2, 4))
+    # Fixed seed: about 1 % of such random models have no transitions near these frequencies.
+    Random.seed!(1)
     # Time reversal without inversion (real H(R), A(R)): only the circular part survives.
     η = inj(random_model(Float64; inversion = false))
     @test maximum(abs, imag(η)) > 1e-8
