@@ -36,6 +36,9 @@ The current grows as dJ_a/dt = 2 η_abc E_b(ω) E_c(−ω) for E(t) = E(ω) e^{�
 with time-reversal symmetry); `imag(η)` is antisymmetric in (b,c) and is the circular
 photogalvanic effect, β_aj = i Σ_bc ε_jbc Im η_abc. Needs a `BerryModel` with the Berry
 connection A(R) (from `.mmn` or a `_tb.dat`).
+
+The sign is that of electrons (charge −|e|, prefactor −π|e|³/ħ²). The sum runs over the bands
+of the model as they are: for a model without spin multiply by 2.
 """
 function injection_current(bm::BerryModel; freqs::Vector{Float64}, fermi_energy::Float64,
                            kmesh::NTuple{3,Int}=(12, 12, 12), smr_width::Float64=0.1)

@@ -110,6 +110,8 @@ Anomalous Hall conductivity (S/cm, axial x/y/z) computed on the irreducible wedg
 under `sym` and symmetrised — the Berry curvature is a pseudovector, so each irreducible point
 contributes `w · (1/|G|) Σ_s det(R_s)·R_s·Ω(k)`. Equal to the full-BZ [`anomalous_hall`] but
 evaluates only the irreducible k-points. `ninfo = (n_irreducible, n_full)`.
+The operations are taken as unitary; in a magnetic crystal leave out those that hold only together
+with time reversal.
 """
 function anomalous_hall_sym(bm::BerryModel, sym::SymmetryOps; fermi_energy::Float64,
                             kmesh::NTuple{3,Int}=(25, 25, 25))
@@ -234,7 +236,12 @@ function irreducible_kmesh(kmesh::NTuple{3,Int}, sym::SymmetryOps;
         kk in seen && continue
         star = Set{NTuple{3,Int}}()          # distinct images (mod 1)
         for s in 1:nsym(sym)
-            push!(star, key(_wrapk(_kact(sym, s, k, kaction, Bmat))))
+            image = _wrapk(_kact(sym, s, k, kaction, Bmat))
+            # an image between mesh points would be counted as its neighbour: wrong weights
+            maximum(abs, image .* SVector(n1, n2, n3) .- key(image)) < 1e-6 ||
+                error("irreducible_kmesh: symmetry operation $s does not map the " *
+                      "$n1×$n2×$n3 k-mesh onto itself")
+            push!(star, key(image))
         end
         for m in star
             push!(seen, m)

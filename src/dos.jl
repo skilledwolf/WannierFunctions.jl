@@ -19,6 +19,11 @@ DOS on the uniform ascending energy grid `energies` (eV). With `spin` (a `SpinMo
 returns the DOS decomposed along the spin axis `polar`, `azimuth` (degrees); pass
 `elec_per_state = 1` for spinor bands. With `project` (WF indices), the DOS is projected onto
 those Wannier functions.
+
+Each level is a unit-area Gaussian exp(−(x/w)²)/(w√π); a level whose width w (adaptive or
+fixed) is below two steps of `energies` is put in the nearest bin instead. The adaptive width
+uses the largest spacing |b_i|/N_i of the mesh, so it needs a mesh that is fine in all three
+directions. Levels within six widths of the ends of the grid lose weight beyond it.
 """
 function density_of_states(bm::BerryModel; energies::AbstractVector{<:Real},
                            kmesh::NTuple{3,Int}=(25, 25, 25),

@@ -1,8 +1,8 @@
 # Localisation at Γ with real Wannier functions.
 #
 # With real orbitals the overlaps M(b) are complex symmetric and the gauge is a real orthogonal
-# matrix O. Lowering the spread then amounts to raising Σ_b w_b Σ_n |(OᵀM(b)O)_nn|², which is the
-# joint approximate diagonalisation of the real symmetric matrices √w Re M(b), √w Im M(b) by Jacobi
+# matrix O. The sweeps lower Ω_I + Ω_OD by raising Σ_b w_b Σ_n |(OᵀM(b)O)_nn|² (Ω_D, which is small
+# at the minimum, is not part of the objective). This is the joint approximate diagonalisation of the real symmetric matrices √w Re M(b), √w Im M(b) by Jacobi
 # rotations: Cardoso & Souloumiac, SIAM J. Matrix Anal. Appl. 17, 161 (1996); Gygi, Fattebert &
 # Schwegler, Comput. Phys. Commun. 155, 1 (2003).
 

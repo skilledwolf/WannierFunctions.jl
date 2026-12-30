@@ -27,14 +27,19 @@ function kdotp(bm::BerryModel; kpoint::AbstractVector=[0.0, 0.0, 0.0], bands::Ve
     H = zeros(ComplexF64, nw, nw)
     dH = [zeros(ComplexF64, nw, nw) for _ in 1:3]
     d2H = [zeros(ComplexF64, nw, nw) for _ in 1:3, _ in 1:3]
-    for ir in 1:length(bm.irvec)
-        fac = cis(TWOPI * dot(kf, SVector{3,Float64}(bm.irvec[ir]...))) / bm.ndegen[ir]
-        Rc = bm.Rcart[ir]
-        @views H .+= fac .* bm.Hr[:, :, ir]
+    # H(R) on the minimal-image set with the weights divided out (the same interpolation as in
+    # `eig_deleig`; with use_ws_distance the derivatives carry the vector of each image)
+    irvec, index = _expanded_rset(bm.irvec, bm.wsdist)
+    Hr = _scatter_ws(bm.Hr, bm.irvec, bm.ndegen, bm.wsdist, index, length(irvec))
+    for ir in 1:length(irvec)
+        R = SVector{3,Float64}(irvec[ir]...)
+        fac = cis(TWOPI * dot(kf, R))
+        Rc = bm.lattice.A * R
+        @views H .+= fac .* Hr[:, :, ir]
         @views for a in 1:3
-            dH[a] .+= (fac * im * Rc[a]) .* bm.Hr[:, :, ir]
+            dH[a] .+= (fac * im * Rc[a]) .* Hr[:, :, ir]
             for b in 1:3
-                d2H[a, b] .+= (-fac * Rc[a] * Rc[b]) .* bm.Hr[:, :, ir]
+                d2H[a, b] .+= (-fac * Rc[a] * Rc[b]) .* Hr[:, :, ir]
             end
         end
     end

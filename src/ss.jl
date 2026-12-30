@@ -1,5 +1,6 @@
 # The single-point-like spread functional of Stengel & Spaldin, PRB 73, 075121 (2006). The diagonal
-# overlaps are averaged over k before the modulus is taken, Ω = Σ_n Σ_b w_b (1 − |M̄_nn(b)|²).
+# overlaps are averaged over k before the modulus is taken, Ω = Σ_n Σ_b w_b (1 − |M̄_nn(b)|²). This is
+# the Γ-only spread of the equivalent supercell without its phase term Σ_b w_b φ_b² − r̄².
 using LinearAlgebra
 
 """

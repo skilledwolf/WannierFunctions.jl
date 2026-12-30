@@ -211,12 +211,31 @@ end
         end
         cp(joinpath(td, "Te.win"), joinpath(tmp, "Te.win"))
         model, win, res = run_wannier(joinpath(tmp, "Te"))
-        energies, qc, dos = run_transport(model, win, res; seedname = joinpath(tmp, "Te"))
-        # assembled blocks vs the reference _htB.dat (F12.6 file precision)
+        num(key) = parse(Float64, first(split(win.raw[key])))
         H00r, H01r = read_ht(joinpath(td, "Te_htB.dat"))
+        @test_logs (:warn, r"Im H") match_mode = :any run_transport(model, win, res;
+                                                                    seedname = joinpath(tmp, "Te"))
         H00, H01 = read_ht(joinpath(tmp, "Te_htB.dat"))
-        @test maximum(abs.(H00 - H00r)) < 1e-5
-        @test maximum(abs.(H01 - H01r)) < 1e-5
+        # The reference counts elements between functions half a supercell apart at both images;
+        # here each image has half of them. All other elements agree to the precision of the file.
+        full(own, ref) = maximum(min.(abs.(own - ref), abs.(2own - ref)))
+        @test full(H00, H00r) < 1e-5
+        @test full(H01, H01r) < 1e-5
+        # The conductance of the full blocks is the number of channels: count the crossings of the
+        # bands of H00 + H01 e^{ik} + h.c. with an energy, half of which move to the right.
+        B00, B01, _ = transport_from_tb(model.lattice, hamiltonian_operator(model, res).irvec,
+            hamiltonian_operator(model, res).data[:, :, :, 1], res.spread.centres,
+            model.kgrid.mp_grid; fermi_energy = num("fermi_energy"))
+        E = reduce(hcat, eigvals(Hermitian(B00 + B01 * cis(k) + B01' * cis(-k)))
+                         for k in range(0, 2π; length = 2001))
+        es = [-2.03, -1.01, 0.53, 1.47]
+        channels(e) = count(i -> (E[i] - e) * (E[i+size(E, 1)] - e) < 0, 1:length(E)-size(E, 1)) / 2
+        for e in es
+            @test transport_bulk(B00, B01; win_min = e, win_max = e)[2][1] ≈ channels(e) atol = 0.02
+        end
+        # Curves of the reference blocks
+        _, qc, dos = transport_bulk(H00r, H01r; win_min = num("tran_win_min"),
+                                    win_max = num("tran_win_max"), energy_step = num("tran_energy_step"))
         # conductance and DOS curves vs the reference scan
         readcurve(f) = [parse(Float64, split(ln)[2]) for ln in readlines(f)
                         if !startswith(strip(ln), "#") && length(split(ln)) == 2]
@@ -224,7 +243,7 @@ end
         dosr = readcurve(joinpath(td, "Te_dos.dat"))
         @test length(qc) == length(qcr)
         @test maximum(abs.(qc .- qcr)) < 1e-5
-        @test maximum(abs.(dos .- dosr)) < 1e-3      # DOS peaks are GF-singularity sensitive
+        @test maximum(abs.(dos .- dosr)) < 2e-3      # peaks feel the 6 decimals of the file
     else
         @test_skip false
     end

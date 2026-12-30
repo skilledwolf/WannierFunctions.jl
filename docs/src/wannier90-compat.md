@@ -61,6 +61,10 @@ Everything on this list is deliberate and documented; nothing else is known to d
 - **Transport from `_htB.dat` files (`tran_read_ht`)** — the development version of
   `wannier90.x` we compared with crashes on such inputs; `read_ht`/`transport_bulk` was validated
   against its full pipeline instead.
+- **Layer blocks for transport** — an element between functions exactly half a supercell apart
+  (even k-mesh along the chain) is shared by its two images, and the imaginary part of H(R) is
+  kept. `wannier90.x` counts the element fully at both images and drops the imaginary part, which
+  changes the bands of the chain, so `_htB.dat`, `_qc.dat` and `_dos.dat` can differ.
 - **Ryoo SHC with `shc_gamma = 2, 3`** — the results of `postw90.x` differ, because spin
   components appear to be mixed there. Results agree for `shc_gamma = 1`.
 - **Stengel–Spaldin functional**: the SS objective surface is a near-flat valley, so the
@@ -77,7 +81,9 @@ Everything on this list is deliberate and documented; nothing else is known to d
   (we get 1474). The mesh cell is divided into six tetrahedra around its shortest diagonal,
   which is our own choice, and the result depends on such choices at the level of 1 % on this
   mesh (another corner order of the same tetrahedra: up to 1.3 %; a longer diagonal: 10 to
-  25 %). Weights and cuts are checked by direct sampling of the same linear interpolants (see
+  25 %). The mesh itself is far from converged: the static value 1474 becomes 1583 on 14³ and 1606
+  on 20³ points, and a direct sum over the interpolated bands (effective mesh 48³ to 70³) gives
+  1400 to 1716, so 910 is excluded, but a 10³ mesh is 10 to 15 % off. Weights and cuts are checked by direct sampling of the same linear interpolants (see
   `test/postw90_responses.jl`). `kubo_eigval_max` is not applied by the tetrahedron method.
 - **Spin Hall conductivity, Qiao method, near degeneracies**: the spin current contains a term
   proportional to 1/(E_m − E_p) whose prefactor does not vanish when two interpolated bands
@@ -98,6 +104,10 @@ Everything on this list is deliberate and documented; nothing else is known to d
 ## Validation
 
 What was validated against which reference, with numbers, is in [Validation](validation.md).
+
+- **Shift current, sign**: like the `-sc_*.dat` files of `postw90.x`, `shift_current` returns the
+  published formula evaluated with a positive charge. The photocurrent of electrons is minus this
+  tensor. `injection_current` has the sign for electrons. Neither has a spin factor.
 
 ## Origin of the code
 

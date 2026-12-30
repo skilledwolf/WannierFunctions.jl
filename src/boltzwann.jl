@@ -54,23 +54,38 @@ function _tdf_energies(win::Tuple{Float64,Float64}, step::Float64, smr_width::Fl
 end
 
 # Seebeck tensor from σ·S. Without carriers σ is singular and S is undefined; report zero.
-_seebeck(σ::Matrix{Float64}, σS::Matrix{Float64}) =
-    cond(σ) < 1e14 ? -(σ \ σS) : zeros(3, 3)
+# A layered (2D) model does not conduct along its normal `dir_2d`, so σ is singular although S
+# is defined in the plane: only the in-plane 2×2 block is then inverted (the keyword
+# `boltz_2d_dir` of the user guide), the other components are zero.
+function _seebeck(σ::Matrix{Float64}, σS::Matrix{Float64}, dir_2d::Int=0)
+    plane = filter(!=(dir_2d), 1:3)
+    S = zeros(3, 3)
+    cond(σ[plane, plane]) < 1e14 && (S[plane, plane] = -(σ[plane, plane] \ σS[plane, plane]))
+    return S
+end
 
 """
     boltzwann(bm; kmesh, relax_time, mus, temps, tdf_energy_step=0.001,
-              tdf_smr_width=0.0, win=nothing, elec_per_state=2) -> BoltzWannResult
+              tdf_smr_width=0.0, win=nothing, elec_per_state=2, dir_2d=0) -> BoltzWannResult
 
 Transport distribution function and RTA transport tensors. `relax_time` in fs, `mus` in eV,
 `temps` in K. `win` is the required (emin, emax) band-energy window in eV, usually the
 disentanglement window; the TDF grid covers it plus a margin of three smearing widths (at least
-0.2 eV) on each side.
+0.2 eV) on each side. With `tdf_smr_width` below two energy steps each level is put in the
+nearest energy bin, which leaves a relative noise of about `tdf_energy_step`/(k_B T) divided by
+the square root of the number of levels within k_B T of μ.
+
+The Seebeck tensor is −σ⁻¹(σS); it is reported as zero where σ is singular. For a layered model
+pass the normal of the layers as `dir_2d` (1, 2 or 3): σ is then inverted in the plane only.
+σ, σS and K of such a model refer to the volume of the cell, vacuum included.
 """
 function boltzwann(bm::BerryModel; kmesh::NTuple{3,Int}=(25, 25, 25), relax_time::Float64=10.0,
                    mus::Vector{Float64}, temps::Vector{Float64},
                    tdf_energy_step::Float64=0.001, tdf_smr_width::Float64=0.0,
                    win::Union{Nothing,Tuple{Float64,Float64}}=nothing,
-                   elec_per_state::Int=2)
+                   elec_per_state::Int=2, dir_2d::Int=0)
+    dir_2d in 0:3 || error("boltzwann: dir_2d must be 0 (bulk) or the layer normal 1, 2 or 3")
+    all(>(0), temps) || error("boltzwann: temperatures must be positive (got $temps)")
     win === nothing &&
         error("boltzwann: pass the energy window of the bands, e.g. win = extrema(eig)")
     es = _tdf_energies(win, tdf_energy_step, tdf_smr_width)
@@ -113,7 +128,7 @@ function boltzwann(bm::BerryModel; kmesh::NTuple{3,Int}=(25, 25, 25), relax_time
         elcond[:, :, iμ, iT] = σ
         sigmas[:, :, iμ, iT] = σS
         kappa[:, :, iμ, iT] = K
-        seebeck[:, :, iμ, iT] = _seebeck(σ, σS)
+        seebeck[:, :, iμ, iT] = _seebeck(σ, σS, dir_2d)
     end
     return BoltzWannResult(es, tdf, mus, temps, elcond, sigmas, seebeck, kappa)
 end

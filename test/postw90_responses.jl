@@ -723,7 +723,8 @@ end
         # Frequency scan at E_F = 18.3823 eV. The benchmark Pt-shc-freqscan.dat has 910.21 at
         # ω = 0, which the sampling check below excludes for our interpolants, and Im σ = 1.873,
         # 1655.69, 1552.06 at ω = 0.1, 1.0, 1.5 eV (ours: −4.75, 1567.19, 1473.92). Its real
-        # parts at ω > 0 agree with ours within 1.2 %.
+        # parts at ω > 0 agree with ours within 1.2 %. The stored values are those of this mesh, not
+        # converged ones: 14³ and 20³ points give 1583 and 1606 at ω = 0.
         freq = shc_tetra(sm; kmesh = (10, 10, 10), freqs = [0.0, 0.1, 1.0, 1.5],
                          fermi_energy = 18.3823)
         static = shc_tetra(sm; kmesh = (10, 10, 10), fermi_energies = [18.3823])[1]

@@ -90,6 +90,13 @@ function _pw_path_width(smr)
     return smr.smr_width
 end
 
+"`boltz_2d_dir`: the normal of a layered system (`x`, `y`, `z`), or `no` for a bulk one → 1, 2, 3 or 0."
+function _pw_2d_dir(value::AbstractString)
+    dir = findfirst(==(lowercase(strip(value))), ("no", "x", "y", "z"))
+    dir === nothing && error("boltz_2d_dir must be x, y, z or no (got `$value`)")
+    return dir - 1
+end
+
 "Largest optical frequency by default: up to the top of the frozen window, else all bands."
 function _pw_freq_max(win::WinInput, fermis, eig)
     win.dis_froz_max != -Inf && !isempty(fermis) &&
@@ -503,7 +510,8 @@ function postw90_main(seedname::AbstractString; verbose::Bool=true)
                       tdf_energy_step=_getfloat(raw, "boltz_tdf_energy_step", 0.001),
                       tdf_smr_width=_getfloat(raw, "boltz_tdf_smr_fixed_en_width", 0.0),
                       win=(wmin, wmax),
-                      elec_per_state=elec_per_state)
+                      elec_per_state=elec_per_state,
+                      dir_2d=_pw_2d_dir(get(raw, "boltz_2d_dir", "no")))
         write_boltzwann(seedname, r)
         say("  * $(seedname)_tdf/_elcond/_sigmas/_seebeck/_kappa.dat")
         if _getbool(raw, "boltz_calc_also_dos", false)

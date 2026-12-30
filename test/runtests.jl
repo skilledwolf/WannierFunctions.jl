@@ -12,3 +12,6 @@ include("postw90_responses.jl")     # spin, kpath, gyrotropic, shift current, te
 include("symmetry_slwf.jl")         # BZ reduction, SLWF+C, symmetry-adapted WFs
 include("driver_transport.jl")      # postw90.jl driver, ballistic transport, Γ-only parity
 include("extras_features.jl")       # higher-order FD, SS functional, injection, DFTK, CLI
+include("physics_nonlinear_transport.jl")   # closed forms, identities and brute force: sc, injection, BoltzWann, DOS, k·p
+include("physics_linear_responses.jl")  # exact results, identities, sums over states (no stored data)
+include("physics_localisation.jl")     # exact models and identities, independent of Wannier90

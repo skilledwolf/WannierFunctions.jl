@@ -5,7 +5,12 @@
 using Printf
 using StaticArrays
 
-"Light per-k interpolation: eigenvalues and (optionally) their Cartesian derivatives (eV·Å)."
+"""
+Light per-k interpolation: eigenvalues and (optionally) their Cartesian derivatives (eV·Å),
+`dE[α, n] = Re[U†∂_αH U]_nn`. Where bands are degenerate this is the diagonal in an arbitrary
+basis of the degenerate subspace, not the slopes of the bands (no degenerate perturbation
+theory, i.e. `use_degen_pert = false`); only the sum over the degenerate bands is defined there.
+"""
 function eig_deleig(bm::BerryModel, kfrac::AbstractVector; deriv::Bool=true)
     E, dE, _ = eig_deleig_vec(bm, kfrac; deriv=deriv)
     return E, dE

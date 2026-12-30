@@ -33,7 +33,7 @@ const SUPPORTED_KEYWORDS = Set{String}([
     "boltz_calc_also_dos", "boltz_dos_adpt_smr", "boltz_dos_adpt_smr_fac",
     "boltz_dos_energy_max", "boltz_dos_energy_min", "boltz_dos_energy_step",
     "boltz_dos_adpt_smr_max", "boltz_dos_smr_fixed_en_width", "boltz_dos_smr_type",
-    "boltz_kmesh", "boltz_mu_max", "boltz_mu_min",
+    "boltz_kmesh", "boltz_mu_max", "boltz_mu_min", "boltz_2d_dir",
     "boltz_mu_step", "boltz_relax_time", "boltz_tdf_energy_step",
     "boltz_tdf_smr_fixed_en_width", "boltz_temp_max", "boltz_temp_min", "boltz_temp_step",
     "boltzwann", "dis_froz_proj", "dis_proj_max", "dis_proj_min", "dis_spheres_first_wann",

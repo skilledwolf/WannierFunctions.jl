@@ -111,6 +111,9 @@ energy.
 Elements between functions further apart than `dist_cutoff` (Å) or half the supercell are
 dropped, and so are elements below `hr_cutoff` (eV). The distance is taken along the axis if
 `dist_cutoff_mode` contains `one_dim`, else in space.
+
+A function exactly half a supercell away has two equidistant images; each gets half of the element,
+as in Wannier interpolation. The blocks are complex, so spinors and complex gauges are covered.
 """
 function transport_from_tb(lattice::Lattice, irvec::Vector{NTuple{3,Int}},
                            Hr::Array{ComplexF64,3}, centres::Matrix{Float64},
@@ -128,13 +131,16 @@ function transport_from_tb(lattice::Lattice, irvec::Vector{NTuple{3,Int}},
     # No pair of functions is within the cutoff beyond `reach` cells.
     lo, hi = extrema(c -> c[axis], r)
     reach = floor(Int, (cutoff + hi - lo) / norm(a)) + 1
-    ir_of = _cells_along_chain(irvec, along, mp_grid[along])
-    h = Dict{Int,Matrix{Float64}}()
+    N = mp_grid[along]
+    ir_of = _cells_along_chain(irvec, along, N)
+    # The slack keeps pairs exactly at the cutoff in spite of rounding.
+    kept(i, j, n) = distance(r[j] + n * a - r[i]) <= cutoff + 1e-8
+    h = Dict{Int,Matrix{ComplexF64}}()
     for n in -reach:reach
-        hn = real(Hr[:, :, ir_of[mod(n, mp_grid[along])]])
+        hn = Hr[:, :, ir_of[mod(n, N)]]
         for j in eachindex(r), i in eachindex(r)
-            # The slack keeps pairs exactly at the cutoff in spite of rounding.
-            distance(r[j] + n * a - r[i]) > cutoff + 1e-8 && (hn[i, j] = 0)
+            # H(R) is periodic in N cells: share the element among its images within the cutoff.
+            hn[i, j] *= kept(i, j, n) ? 1 / count(m -> kept(i, j, m), n-2N:N:n+2N) : 0
         end
         maximum(abs, hn) > hr_cutoff && (h[n] = hn)
     end
@@ -144,7 +150,7 @@ function transport_from_tb(lattice::Lattice, irvec::Vector{NTuple{3,Int}},
     foreach(hn -> hn[abs.(hn) .< hr_cutoff] .= 0, values(h))
 
     nw = length(r)
-    none = zeros(nw, nw)
+    none = zeros(ComplexF64, nw, nw)
     H00 = _layer_block(n -> get(h, n, none), nw, P)
     H01 = _layer_block(n -> get(h, n + P, none), nw, P)
     return H00 - fermi_energy * I, H01, P
@@ -168,7 +174,7 @@ end
 
 "Matrix of P × P cells whose block (p, q) is `block(q − p)`."
 function _layer_block(block, nw::Int, P::Int)
-    H = Matrix{Float64}(undef, nw * P, nw * P)
+    H = Matrix{ComplexF64}(undef, nw * P, nw * P)
     for q in 0:P-1, p in 0:P-1
         H[p*nw .+ (1:nw), q*nw .+ (1:nw)] = block(q - p)
     end
@@ -223,16 +229,20 @@ end
 
 """
     write_ht(path, H00, H01; header) — write a `seedname_htB.dat` (reference format).
+
+The format holds real numbers only; a warning is issued if an imaginary part is lost.
 """
-function write_ht(path::AbstractString, H00::Matrix{Float64}, H01::Matrix{Float64};
+function write_ht(path::AbstractString, H00::AbstractMatrix, H01::AbstractMatrix;
                   header::AbstractString="written by WannierFunctions.jl")
+    lost = max(maximum(abs ∘ imag, H00), maximum(abs ∘ imag, H01))
+    lost > 5e-7 && @warn "write_ht: the file format is real; Im H (up to $lost eV) is not written"
     n = size(H00, 1)
     open(path, "w") do io
         println(io, " ", header)
         println(io, lpad(n, 6))
-        _write_f126(io, H00)
+        _write_f126(io, real(H00))
         println(io, lpad(n, 6))
-        _write_f126(io, H01)
+        _write_f126(io, real(H01))
     end
     return path
 end

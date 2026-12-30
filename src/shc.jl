@@ -360,6 +360,9 @@ end
 
 Static spin Hall conductivity σ^{spin γ}_{αβ} for each Fermi level (T = 0 occupations; a band
 exactly at the Fermi level counts as empty). `sm` is an `ShcModel` (Qiao) or `ShcRyooModel`.
+
+The energy denominators are (ΔE)² + η². By default η follows the mesh spacing, so a quantised value
+is reached only on dense meshes; `adaptive=false` with `smr_width=0` leaves η out.
 """
 function shc_fermiscan(sm::Union{ShcModel,ShcRyooModel}; fermi_energies::Vector{Float64},
                        kmesh::NTuple{3,Int}=(25, 25, 25), γ::Int=3, α::Int=1, β::Int=2,

@@ -24,7 +24,7 @@ Three classes of oracle, in decreasing order of strength:
    current, real part), the same tight-binding model is evaluated by an independent code (WannierBerri)
    and the results compared, with the agreement level and its limiting factor stated.
 
-The suite has 1117 tests in nine files (count of 29 December 2026; one more is marked as skipped).
+The suite has 2307 tests in twelve files (count of 30 December 2026; one more is marked as skipped).
 Tests degrade gracefully: cases needing the reference clone or optional tools skip rather
 than fail.
 
@@ -83,11 +83,34 @@ families.
 | Stengel–Spaldin | state-function parity to 9–10 digits (see [compatibility](wannier90-compat.md) for why stopping points are not comparable) |
 | Guiding centres / precond / select_projections | silicon/GaAs oracles |
 
+## Checks independent of Wannier90
+
+Agreement with another program does not exclude a shared mistake. The files `test/physics_*.jl`
+therefore compare with exact results, identities and separately written brute-force sums, on models
+built in memory (they also run in CI, without the reference files). Deliberate errors in the source
+(sign, factor of two, dropped term) were used to confirm that the checks can fail.
+
+| Area | Checked against |
+|------|-----------------|
+| Localisation | closed-form spread and Zak-phase centres of the SSH chain; gradients by finite differences; exact subspaces; Γ-only supercell = k-mesh |
+| Hall responses | Streda counting on a magnetic supercell (sign and e²/h); spin Hall of a model with conserved s_z; all components by sums over states |
+| Orbital magnetisation | field derivative of the grand potential; dM/dμ = −σ_xy/e |
+| Optical conductivity | f-sum rule, Kramers–Kronig relations, σ_A(0) = anomalous Hall |
+| Gyrotropic, shift and injection currents | sums over states; finite differences of eigenvectors; golden rule for two localised orbitals; quantised circular photogalvanic effect of Weyl points |
+| Boltzmann transport, DOS | closed forms of the tight-binding chain; Sommerfeld expansion, Mott formula, Wiedemann–Franz law |
+| k·p, velocities | exact bands and finite differences |
+| Tetrahedron weights | quadrature and closed forms |
+| Ballistic transport | recursive Green functions; number of open channels |
+
+Not covered this way: the spin part of the natural optical activity, one term of the Qiao spin Hall
+formula that vanishes in every model with a known answer, and symmetry-adapted functions beyond
+inversion.
+
 ## Beyond-parity features
 
 | Feature | Validation |
 |---------|-----------|
-| Ballistic transport (`tran_bulk`) | self-generated `wannier90.x` oracle on Te: T(E) to 9·10⁻⁷ over the full scan, H00/H01 at file precision |
+| Ballistic transport (`tran_bulk`) | self-generated `wannier90.x` oracle on Te: T(E) of the reference blocks; H00/H01 at file precision apart from a corrected double count (see [compatibility](wannier90-compat.md)); T(E) = number of open channels |
 | Irreducible-BZ integration | wedge AHC = full-BZ to 8·10⁻⁶; Fe morb to 2·10⁻⁶ with 78/512 k-points; DOS exact; k-reduction eigenvalue multiset exact |
 | Injection current | WannierBerri cross-validation on a shared TB model, ~10⁻⁴ agreement (degeneracy-regularisation limited) |
 | TB-model input | H(R)/r(R) file round-trip exact; Fe AHC reproduced from `_tb.dat` alone |

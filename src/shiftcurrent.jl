@@ -24,6 +24,20 @@ Shift-current tensor at the frequencies `freqs` (eV, any list). `centres` is the
 used by the tight-binding phase convention (`phase_conv = 1`); `phase_conv = 2` is the plain
 Wannier90 convention. `sc` is 3×6×nfreq: `sc[a, bc, :]` = σ_abc with a the current direction
 and bc packing (xx, yy, zz, xy, xz, yz), in A/V².
+
+Sign and spin: the result is Eq. 8 of IATS18 evaluated with a positive charge e = +|e| and
+summed over the bands of the model as they are, which is what the `-sc_*.dat` files of postw90
+contain. The formula is odd in the charge of the carriers, so that the photocurrent of
+electrons (charge −|e|), j_a = 2σ_abc E_b(ω)E_c(−ω), is **minus** the returned tensor: two
+orbitals at x₁ and x₂ with dipole element ρ and gap Δ give σ_xxx = +π|e|³(x₂ − x₁)ρ²δ(Δ − ħω)/(ħV)
+here, while each absorbed photon moves an electron by x₂ − x₁. `injection_current`
+has the sign for electrons. For a model without spin (one Wannier function for both spins)
+multiply by 2.
+
+At finite `sc_eta` the generalised derivative is the sum over states with the energy
+denominators of the intermediate bands replaced by ω/(ω² + η²); with `eta_corr` it is the
+same for both phase conventions (PRB 103, 247101), without it only for η → 0.
+With adaptive broadening a pair of bands with equal velocities gets no weight.
 """
 function shift_current(bm::BerryModel, centres::AbstractMatrix;
                        fermi_energy::Float64, freqs::Vector{Float64},
@@ -34,6 +48,8 @@ function shift_current(bm::BerryModel, centres::AbstractMatrix;
                        eigval_max::Float64=Inf)
     phase_conv in (1, 2) || error("shift_current: phase_conv must be 1 or 2")
     size(bm.Ar, 4) == 3 || error("shift_current: the BerryModel needs A(R) (.mmn)")
+    adaptive || smr_width > 0 ||
+        error("shift_current: adaptive = false needs a positive smr_width")
     ops = _sc_ops(bm, centres, phase_conv)
     nfreq = length(freqs)
     Δk = kmesh_spacing(bm.lattice, kmesh)
