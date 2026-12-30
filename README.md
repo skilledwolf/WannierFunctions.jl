@@ -11,8 +11,8 @@ files, and also usable entirely **in memory** from a Julia DFT code (DFTK.jl), w
 and no external binaries.
 
 It is a separate project, not affiliated with the official [Wannier90](https://wannier.org)
-project. Its code is written from the published papers and the documented file formats (see
-[Origin of the code](docs/src/wannier90-compat.md#Origin-of-the-code) for the history). Every
+project. It is a clean reimplementation from the primary literature and the documented file formats
+([Origin of the code](docs/src/wannier90-compat.md#Origin-of-the-code)). Every
 feature is validated against reference outputs — see [Validation](docs/src/validation.md) for the methodology and numbers
 (1117 tests; spread components typically reproduce the reference to print precision).
 

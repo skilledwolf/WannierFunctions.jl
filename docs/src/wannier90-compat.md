@@ -101,12 +101,21 @@ What was validated against which reference, with numbers, is in [Validation](val
 
 ## Origin of the code
 
-The code is written from the papers cited in it, the Wannier90 user guide and the file formats.
-Behaviour that has to agree with the Wannier90 programs (file layouts, sampling rules, iteration and
-stopping rules) is fixed by comparison with their output files.
+WannierFunctions.jl is a clean reimplementation from the primary literature. The physics and the
+algorithms are written from the papers cited in the code. Input keywords, file formats and the
+sampling and stopping rules follow the Wannier90 user guide and output files, so that the two
+programs can replace each other.
 
-This was not so from the start. About 2900 lines of the first versions, from July 2026, followed the
-Fortran source of Wannier90 closely. Wannier90 is under the LGPL (the GPL up to version 3.1), which
-does not fit the MIT licence of this package. In December 2026 these parts were removed and written
-again by AI agents that worked from a description of the task and the papers, without access to the
-Fortran source or the removed versions. The result was then compared with the Fortran source.
+The history, for the record: in December 2026 we found that parts of the first versions (July 2026,
+about 2900 lines) followed the Fortran source of Wannier90. That source is under the LGPL (the GPL
+up to version 3.1), which does not fit the MIT licence of this package. We removed all these parts
+and wrote them again as a clean-room reimplementation:
+
+- The new code was written from the papers and from specifications of the required behaviour, by
+  authors (AI agents) who had access neither to the Fortran source nor to the removed code.
+- The specifications were prepared separately, by agents who had read the old code and the Fortran
+  source. They state formulas, conventions and file layouts.
+- A separate comparison with the Fortran source found no copied function in the result.
+
+The removed versions are still in the git history before commit `201c021`. They are not part of the
+package.
